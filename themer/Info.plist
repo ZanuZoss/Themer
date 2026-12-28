@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>	<string>org.themer.nano.wallpapers</string>
+	<key>CFBundleName</key>		<string>Themer</string>
+	<key>CFBundleExecutable</key>	<string>themer</string>
+	<key>HBAppKind</key>			<integer>1</integer>
+	<key>HBIconGlyph</key>		<string>image</string>
+	<key>HBIconColor</key>		<string>#7C6CF0</string>
+</dict>
+</plist>

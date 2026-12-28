@@ -1,0 +1,282 @@
+diff --git a/src/libs/lodepng/lodepng.c b/src/libs/lodepng/lodepng.c
+index b339538..1422573 100644
+--- a/src/libs/lodepng/lodepng.c
++++ b/src/libs/lodepng/lodepng.c
+@@ -32,6 +32,14 @@ Rename this file to lodepng.cpp to use it for C++, or to lodepng.c to use it for
+ #if LV_USE_LODEPNG
+ #include "../../core/lv_global.h"
+ 
++/* App-local opt-in used by Themer's memory-saving PNG conversion path. */
++extern unsigned themer_lodepng_raw_output __attribute__((weak));
++extern unsigned themer_lodepng_stream_output __attribute__((weak));
++extern unsigned char themer_lodepng_stream_window[] __attribute__((weak));
++extern size_t themer_lodepng_stream_total __attribute__((weak));
++extern unsigned themer_lodepng_stream_error __attribute__((weak));
++extern void (*themer_lodepng_stream_consumer)(const unsigned char *, size_t) __attribute__((weak));
++
+ #define image_cache_draw_buf_handlers &(LV_GLOBAL_DEFAULT()->image_cache_draw_buf_handlers)
+ 
+ #ifdef LODEPNG_COMPILE_DISK
+@@ -280,6 +288,39 @@ typedef struct ucvector {
+     size_t allocsize; /*allocated size*/
+ } ucvector;
+ 
++#define THEMER_STREAM_WINDOW_SIZE 65536u
++#define THEMER_STREAM_KEEP_SIZE   32768u
++
++static unsigned themer_stream_active(void)
++{
++    return &themer_lodepng_stream_output && themer_lodepng_stream_output &&
++           &themer_lodepng_stream_window && &themer_lodepng_stream_consumer;
++}
++
++static void themer_stream_flush(ucvector *out, unsigned final)
++{
++    size_t count;
++    if(!themer_stream_active()) return;
++    if(final) count = out->size;
++    else if(out->size > THEMER_STREAM_WINDOW_SIZE - 258u)
++        count = out->size - THEMER_STREAM_KEEP_SIZE;
++    else return;
++    if(count && themer_lodepng_stream_consumer)
++        themer_lodepng_stream_consumer(out->data, count);
++    themer_lodepng_stream_total += count;
++    if(final) out->size = 0;
++    else {
++        memmove(out->data, out->data + count, out->size - count);
++        out->size -= count;
++    }
++}
++
++static void themer_stream_append(ucvector *out, unsigned char value)
++{
++    out->data[out->size++] = value;
++    themer_stream_flush(out, 0);
++}
++
+ /*returns 1 if success, 0 if failure ==> nothing done*/
+ static unsigned ucvector_reserve(ucvector * p, size_t size)
+ {
+@@ -1318,7 +1359,7 @@ static unsigned inflateHuffmanBlock(ucvector * out, LodePNGBitReader * reader,
+         260; /* must be at least 258 for max length, and a few extra for adding a few extra literals */
+     int done = 0;
+ 
+-    if(!ucvector_reserve(out, out->size + reserved_size)) return 83; /*alloc fail*/
++    if(!themer_stream_active() && !ucvector_reserve(out, out->size + reserved_size)) return 83; /*alloc fail*/
+ 
+     HuffmanTree_init(&tree_ll);
+     HuffmanTree_init(&tree_d);
+@@ -1336,11 +1377,13 @@ static unsigned inflateHuffmanBlock(ucvector * out, LodePNGBitReader * reader,
+         code_ll = huffmanDecodeSymbol(reader, &tree_ll);
+         if(code_ll <= 255) {
+             /*slightly faster code path if multiple literals in a row*/
+-            out->data[out->size++] = (unsigned char)code_ll;
++            if(themer_stream_active()) themer_stream_append(out, (unsigned char)code_ll);
++            else out->data[out->size++] = (unsigned char)code_ll;
+             code_ll = huffmanDecodeSymbol(reader, &tree_ll);
+         }
+         if(code_ll <= 255) { /*literal symbol*/
+-            out->data[out->size++] = (unsigned char)code_ll;
++            if(themer_stream_active()) themer_stream_append(out, (unsigned char)code_ll);
++            else out->data[out->size++] = (unsigned char)code_ll;
+         }
+         else if(code_ll >= FIRST_LENGTH_CODE_INDEX && code_ll <= LAST_LENGTH_CODE_INDEX) { /*length code*/
+             unsigned code_d, distance;
+@@ -1383,17 +1426,26 @@ static unsigned inflateHuffmanBlock(ucvector * out, LodePNGBitReader * reader,
+             if(distance > start) ERROR_BREAK(52); /*too long backward distance*/
+             backward = start - distance;
+ 
+-            out->size += length;
+-            if(distance < length) {
++            if(themer_stream_active()) {
+                 size_t forward;
+-                lodepng_memcpy(out->data + start, out->data + backward, distance);
+-                start += distance;
+-                for(forward = distance; forward < length; ++forward) {
+-                    out->data[start++] = out->data[backward++];
++                for(forward = 0; forward < length; ++forward) {
++                    if(distance > out->size) ERROR_BREAK(52);
++                    themer_stream_append(out, out->data[out->size - distance]);
+                 }
+             }
+             else {
+-                lodepng_memcpy(out->data + start, out->data + backward, length);
++                out->size += length;
++                if(distance < length) {
++                    size_t forward;
++                    lodepng_memcpy(out->data + start, out->data + backward, distance);
++                    start += distance;
++                    for(forward = distance; forward < length; ++forward) {
++                        out->data[start++] = out->data[backward++];
++                    }
++                }
++                else {
++                    lodepng_memcpy(out->data + start, out->data + backward, length);
++                }
+             }
+         }
+         else if(code_ll == 256) {
+@@ -1402,7 +1454,10 @@ static unsigned inflateHuffmanBlock(ucvector * out, LodePNGBitReader * reader,
+         else { /*if(code_ll == INVALIDSYMBOL)*/
+             ERROR_BREAK(16); /*error: tried to read disallowed huffman symbol*/
+         }
+-        if(out->allocsize - out->size < reserved_size) {
++        if(themer_stream_active() && themer_lodepng_stream_error) {
++            error = themer_lodepng_stream_error;
++        }
++        if(!themer_stream_active() && out->allocsize - out->size < reserved_size) {
+             if(!ucvector_reserve(out, out->size + reserved_size)) ERROR_BREAK(83); /*alloc fail*/
+         }
+         /*check if any of the ensureBits above went out of bounds*/
+@@ -1445,15 +1500,22 @@ static unsigned inflateNoCompression(ucvector * out, LodePNGBitReader * reader,
+         return 21; /*error: NLEN is not one's complement of LEN*/
+     }
+ 
+-    if(!ucvector_resize(out, out->size + LEN)) return 83; /*alloc fail*/
+-
+     /*read the literal data: LEN bytes are now stored in the out buffer*/
+     if(bytepos + LEN > size) return 23; /*error: reading outside of in buffer*/
+-
+-    /*out->data can be NULL (when LEN is zero), and arithmetics on NULL ptr is undefined*/
+-    if(LEN) {
+-        lodepng_memcpy(out->data + out->size - LEN, reader->data + bytepos, LEN);
++    if(themer_stream_active()) {
++        unsigned i;
++        for(i = 0; i < LEN; ++i) {
++            themer_stream_append(out, reader->data[bytepos + i]);
++            if(themer_lodepng_stream_error) return themer_lodepng_stream_error;
++        }
+         bytepos += LEN;
++    } else {
++        if(!ucvector_resize(out, out->size + LEN)) return 83; /*alloc fail*/
++        /*out->data can be NULL (when LEN is zero), and arithmetics on NULL ptr is undefined*/
++        if(LEN) {
++            lodepng_memcpy(out->data + out->size - LEN, reader->data + bytepos, LEN);
++            bytepos += LEN;
++        }
+     }
+ 
+     reader->bp = bytepos << 3u;
+@@ -1492,8 +1554,21 @@ unsigned lodepng_inflate(unsigned char ** out, size_t * outsize,
+                          const unsigned char * in, size_t insize,
+                          const LodePNGDecompressSettings * settings)
+ {
+-    ucvector v = ucvector_init(*out, *outsize);
++    ucvector v;
++    if(themer_stream_active()) {
++        v = ucvector_init(themer_lodepng_stream_window, 0);
++        v.allocsize = THEMER_STREAM_WINDOW_SIZE;
++        themer_lodepng_stream_total = 0;
++        themer_lodepng_stream_error = 0;
++    } else v = ucvector_init(*out, *outsize);
+     unsigned error = lodepng_inflatev(&v, in, insize, settings);
++    if(themer_stream_active()) {
++        if(!error) themer_stream_flush(&v, 1);
++        if(themer_lodepng_stream_error) error = themer_lodepng_stream_error;
++        *out = NULL;
++        *outsize = themer_lodepng_stream_total;
++        return error;
++    }
+     *out = v.data;
+     *outsize = v.size;
+     return error;
+@@ -5598,7 +5673,9 @@ static void decodeGeneric(unsigned char ** out, unsigned * w, unsigned * h,
+ {
+     unsigned char IEND = 0;
+     const unsigned char * chunk; /*points to beginning of next chunk*/
+-    unsigned char * idat; /*the data from idat chunks, zlib compressed*/
++    unsigned char * idat = 0; /*IDAT bytes, direct input when there is one chunk*/
++    unsigned idat_owned = 0;
++    unsigned idat_is_input = 0;
+     size_t idatsize = 0;
+     unsigned char * scanlines = 0;
+     size_t scanlines_size = 0, expected_size = 0;
+@@ -5622,10 +5699,6 @@ static void decodeGeneric(unsigned char ** out, unsigned * w, unsigned * h,
+         CERROR_RETURN(state->error, 92); /*overflow possible due to amount of pixels*/
+     }
+ 
+-    /*the input filesize is a safe upper bound for the sum of idat chunks size*/
+-    idat = (unsigned char *)lodepng_malloc(insize);
+-    if(!idat) CERROR_RETURN(state->error, 83); /*alloc fail*/
+-
+     chunk = &in[33]; /*first byte of the first chunk after the header*/
+ 
+     /*loop through the chunks, ignoring unknown chunks and stopping at IEND chunk.
+@@ -5662,8 +5735,25 @@ static void decodeGeneric(unsigned char ** out, unsigned * w, unsigned * h,
+             size_t newsize;
+             if(lodepng_addofl(idatsize, chunkLength, &newsize)) CERROR_BREAK(state->error, 95);
+             if(newsize > insize) CERROR_BREAK(state->error, 95);
+-            lodepng_memcpy(idat + idatsize, data, chunkLength);
+-            idatsize += chunkLength;
++            if(idatsize == 0) {
++                /* Most generated PNGs have a single IDAT chunk. Point into
++                 * the caller's input buffer to avoid another file-sized heap
++                 * allocation while converting large images on constrained devices. */
++                idat = (unsigned char *)data;
++                idat_is_input = 1;
++            }
++            else {
++                if(idat_is_input) {
++                    unsigned char * joined = (unsigned char *)lodepng_malloc(insize);
++                    if(!joined) CERROR_BREAK(state->error, 83);
++                    lodepng_memcpy(joined, idat, idatsize);
++                    idat = joined;
++                    idat_owned = 1;
++                    idat_is_input = 0;
++                }
++                lodepng_memcpy(idat + idatsize, data, chunkLength);
++            }
++            idatsize = newsize;
+ #ifdef LODEPNG_COMPILE_ANCILLARY_CHUNKS
+             critical_pos = 3;
+ #endif /*LODEPNG_COMPILE_ANCILLARY_CHUNKS*/
+@@ -5790,25 +5880,38 @@ static void decodeGeneric(unsigned char ** out, unsigned * w, unsigned * h,
+             expected_size += lodepng_get_raw_size_idat((*w + 0), (*h + 0) >> 1, bpp);
+         }
+ 
+-        state->error = zlib_decompress(&scanlines, &scanlines_size, expected_size, idat, idatsize,
+-                                       &state->decoder.zlibsettings);
++        if(!idat || idatsize == 0) state->error = 30;
++        else state->error = zlib_decompress(&scanlines, &scanlines_size, expected_size, idat, idatsize,
++                                            &state->decoder.zlibsettings);
+     }
+     if(!state->error && scanlines_size != expected_size) state->error = 91; /*decompressed size doesn't match prediction*/
+-    lodepng_free(idat);
+-
+-    if(!state->error) {
+-        lv_draw_buf_t * decoded = lv_draw_buf_create_ex(image_cache_draw_buf_handlers, *w, *h, LV_COLOR_FORMAT_ARGB8888, 4 * *w);
++    if(idat_owned) lodepng_free(idat);
++
++    if(!state->error && &themer_lodepng_raw_output && themer_lodepng_raw_output &&
++       !state->decoder.color_convert && state->info_png.interlace_method == 0) {
++        /* Return native PNG pixels after unfiltering in place. Themer converts
++         * only the screen-sized sample, avoiding a second source-sized RGBA buffer. */
++        state->error = postProcessScanlines(scanlines, scanlines, *w, *h,
++                                            &state->info_png);
++        if(!state->error) {
++            *out = scanlines;
++            scanlines = NULL;
++        }
++    }
++    else if(!state->error) {
++        /* Normal LVGL decode path for interlaced images and other callers. */
++        lv_draw_buf_t * decoded = lv_draw_buf_create_ex(image_cache_draw_buf_handlers,
++                                                         *w, *h, LV_COLOR_FORMAT_ARGB8888,
++                                                         4u * *w);
+         if(decoded) {
+             *out = (unsigned char*)decoded;
+             outsize = decoded->data_size;
++            lodepng_memset(decoded->data, 0, outsize);
++            state->error = postProcessScanlines(decoded->data, scanlines, *w, *h,
++                                                &state->info_png);
+         }
+         else state->error = 83; /*alloc fail*/
+     }
+-    if(!state->error) {
+-        lv_draw_buf_t * decoded = (lv_draw_buf_t *)*out;
+-        lodepng_memset(decoded->data, 0, outsize);
+-        state->error = postProcessScanlines(decoded->data, scanlines, *w, *h, &state->info_png);
+-    }
+     lodepng_free(scanlines);
+ }
+ 
