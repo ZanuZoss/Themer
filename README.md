@@ -1,10 +1,7 @@
-<p align="center">
-  <img src="Assets/Themer.png" alt="Themer" width="72" align="middle">
-  <span>&nbsp;&nbsp;</span>
-  <strong style="font-size: 128px;">Themer</strong>
-</p>
-
----
+<h1 align="center">
+  <img src="Assets/Themer.png" width="72" alt="Themer" valign="middle">
+  &nbsp; Themer
+</h1>
 
 Themer allows for customising assets of iPod nano operating system in a really easy way, without IPSW Restoring.
 
@@ -156,6 +153,6 @@ For more questions or help, join the [NanoApps Discord server](https://discord.g
 
 <p align="center">
   <a href="https://napps.store/app/themer-7fc4fc">
-    <img src="Assets/Themer-88x31.png" alt="Themer">
+    <img src="Assets/Themer-88x31.gif" alt="Themer">
   </a>
 </p>
