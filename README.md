@@ -3,6 +3,13 @@
   &nbsp; Themer
 </h1>
 
+<p align="center">
+  <img src="Assets/blackipod.png" height="500">
+  &nbsp;&nbsp;&nbsp;
+  <img src="Assets/silveripod.png" height="500">
+</p>
+
+
 Themer allows for customising assets of iPod nano operating system in a really easy way, without IPSW Restoring.
 
 Themer can change wallpapers and app icons. It supports `.png` and `.bmp` images, and you can resize or zoom an image to set it up as wallpaper. You can also change system colors.
