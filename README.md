@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ZanuZoss/Themer/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Themer%20Attribution-blue?style=flat-square" alt="License"></a>
-  <img src="https://img.shields.io/github/contributors/ZanuZoss/Themer?style=flat-square" alt="Contributors">
+  <a href="https://github.com/ZanuZoss/Themer?tab=License-1-ov-file"><img src="https://img.shields.io/badge/License-Themer%20Attribution-blue?style=flat-square" alt="License"></a>
+  <a href="https://github.com/ZanuZoss/Themer/blob/main/contributors.md"><img src="https://img.shields.io/github/contributors/ZanuZoss/Themer?style=flat-square" alt="Contributors"></a>
   <a href="https://github.com/nfzerox/NanoApps"><img src="https://img.shields.io/badge/Built%20with-NanoApps-4B8BFF?style=flat-square" alt="Built with NanoApps"></a>
 </p>
 
