@@ -7,7 +7,7 @@ from pathlib import Path
 import struct
 import unittest
 
-from app_emulator import (CACHE, DEVICE, FB, FIRST, H, ICON, TABLE, W, ThemerApp, bmp, disk, png)
+from app_emulator import (CACHE, DEVICE, FB, FIRST, H, ICON, TABLE, TURNED_JPEG, W, ThemerApp, bmp, disk, png)
 
 THEMER = Path(__file__).resolve().parents[1]
 APP, ELF = (THEMER / "build" / n for n in ("themer.hbapp", "themer.reloc.elf"))
@@ -25,7 +25,7 @@ def picture(w, h):
     return lambda x, y: ((x * 5 + y) & 255, (y * 3) & 255, (x ^ y) & 255)
 
 
-SCENES = {"wallpapers": [WALLPAPERS, row(0), CANCEL, row(1), APPLY], "icons": [APP_ICONS, PACKS, pick(0), APPLY, (60, 90)]}
+SCENES = {"wallpapers": [WALLPAPERS, row(0), CANCEL, row(1), CANCEL, row(2), APPLY], "icons": [APP_ICONS, PACKS, pick(0), APPLY, (60, 90)]}
 
 
 def refuse_nth(job):
@@ -33,7 +33,8 @@ def refuse_nth(job):
     name, nth = job
     AppTests.setUpClass()
     test = AppTests()
-    files = test.only(a_png=png(60, 108, lambda x, y: bytes((x, y, 9)), 2), b_bmp=bmp(60, 108, picture(60, 108)))
+    files = test.only(a_png=png(60, 108, lambda x, y: bytes((x, y, 9)), 2), b_bmp=bmp(60, 108, picture(60, 108)),
+                      c_jpg=TURNED_JPEG)
     files[ICONS + "Pack/Music.png"] = png(40, 40, lambda x, y: bytes((x, y, 9, 255)))
     m, seen = test.start(files), []
 
@@ -120,6 +121,18 @@ class AppTests(unittest.TestCase):
                 for y in range(35, 370, 7):
                     for x in range(0, W, 3):
                         self.assertEqual(at(x, y), draw(x, y), (x, y))
+
+    def test_turned_jpeg_is_shown_upright(self):
+        m = self.start(self.only(a_jpg=TURNED_JPEG))
+        image = m.heap_now()
+        self.go(m, WALLPAPERS, row(0))
+        at = self.pixels(m)
+        for (x, y), want in (((20, 60), (250, 0, 0)), ((220, 180), (250, 0, 0)), ((20, 260), (0, 0, 250)),
+                             ((220, 360), (0, 0, 250))):
+            self.assertTrue(all(abs(a - b) <= 4 for a, b in zip(at(x, y), want)), ((x, y), at(x, y)))
+        self.go(m, CANCEL, BACK)
+        self.assertEqual((m.heap_now(), m.failures), (image, []))
+        self.assertEqual(m.quit(), {})
 
     def test_apply_and_undo(self):
         m = self.start()

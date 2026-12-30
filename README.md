@@ -69,7 +69,7 @@ Themer adds its parts to `/Library/resident.hbapp` when it is opened. It keeps a
 
 1. Connect the iPod to your computer and open it in **Finder** (Mac) or **File Explorer** (Windows).
 2. Open `/Data/Themer/Wallpapers`.
-3. Copy supported `.png` or `.bmp` files into the `Wallpapers` folder. For BMP images, use uncompressed 24-bit or 32-bit. JPEG is not supported yet.
+3. Copy supported `.png`, `.bmp` or `.jpg` files into the `Wallpapers` folder. For BMP images, use uncompressed 24-bit or 32-bit. For JPEG, use normal (RGB or grayscale) pictures, not CMYK.
 4. Eject the iPod safely.
 5. In Themer, tap **Wallpapers**, choose an image, adjust its crop with pinch and drag, then tap **Apply**. Tap **Cancel** to leave the wallpaper unchanged.
 

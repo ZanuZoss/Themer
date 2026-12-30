@@ -2,6 +2,7 @@
 
 The resident's side of the contract is copied from NanoApps: the image and its zeroed memory are one heap block,
 aux_block is freed after the app has quit, and nothing else is."""
+import base64
 import hashlib
 import struct
 import subprocess
@@ -52,6 +53,29 @@ def bmp(w, h, pixel, bits=24, top_down=False):
     body = b"".join(rows)
     return (b"BM" + struct.pack("<IHHI", 54 + len(body), 0, 0, 54) +
             struct.pack("<IiiHHIIiiII", 40, w, -h if top_down else h, 1, bits, 0, len(body), 0, 0, 0, 0) + body)
+
+
+# A 120x216 JPEG stored on its side and marked "turn a quarter clockwise": red on top, blue below
+TURNED_JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/4QAiRXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAD/2wBDAAYEBQYFBAYGBQYHBwYI"
+    "ChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgo"
+    "KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAB4ANgDASIAAhEBAxEB/8QAHwAAAQUBAQEB"
+    "AQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAk"
+    "M2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKj"
+    "pKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAA"
+    "AAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl"
+    "8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmq"
+    "srO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDziiiivjz+jwooooAKKKKA"
+    "CiiigAooooAKKKKACuBrvq4Gv1/wp/5i/wDuH/7eflniX/zC/wDb/wD7YFFFFfsB+WBRRRQAUUUUAFFFFABRRRQAUUUUAFFFFAHf"
+    "UUUV/IB/UwUUUUAFFFFABRRRQAUUUUAFFFFABXA131cDX6/4U/8AMX/3D/8Abz8s8S/+YX/t/wD9sCiiiv2A/LAooooAKKKKACii"
+    "igAooooAKKKKACiiigDvqKKK/kA/qYKKKKACiiigAooooAKKKKACiiigArga76uBr9f8Kf8AmL/7h/8At5+WeJf/ADC/9v8A/tgU"
+    "UUV+wH5YFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAd9RRRX8gH9TBRRRQAUUUUAFFFFABRRRQAUUUUAFcDXfVwNfr/hT/AMxf/cP/"
+    "ANvPyzxL/wCYX/t//wBsCiiiv2A/LAooooAKKKKACiiigAooooAKKKKACiiigDvqKKK/kA/qYKKKKACiiigAooooAKKKKACiiigA"
+    "rga76uBr9f8ACn/mL/7h/wDt5+WeJf8AzC/9v/8AtgUUUV+wH5YFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAd9RRRX8gH9TBRRRQA"
+    "UUUUAFFFFABRRRQAUUUUAFcDXfVwNfr/AIU/8xf/AHD/APbz8s8S/wDmF/7f/wDbAooor9gPywKKKKACiiigAooooAKKKKACiiig"
+    "AooooA76iiiv5AP6mCiiigAooooAKKKKACiiigAooooAK4Gu+rga/X/Cn/mL/wC4f/t5+WeJf/ML/wBv/wDtgUUUV+wH5YFFFFAB"
+    "RRRQAUUUUAFFFFABRRRQAUUUUAd9RRRX8gH9TBRRRQAUUUUAFFFFABRRRQAUUUUAFcDRRX6/4U/8xf8A3D/9vPyzxL/5hf8At/8A"
+    "9sCiiiv2A/LAooooAKKKKACiiigAooooAKKKKACiiigD/9k=")
 
 
 def icon_file(seed):

@@ -13,6 +13,7 @@
 #include "lvgl/lvgl.h"
 #include "themer_memory.h"
 #include "themer_png.h"
+#include "themer_jpg.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -269,11 +270,6 @@ static bool is_wallpaper_name(const char *name)
 {
     return ascii_ends_with(name, ".bmp") || ascii_ends_with(name, ".png") ||
            ascii_ends_with(name, ".jpg") || ascii_ends_with(name, ".jpeg");
-}
-
-static bool is_supported_name(const char *name)
-{
-    return ascii_ends_with(name, ".bmp") || ascii_ends_with(name, ".png");
 }
 
 static int compare_names_folded(const char *a, const char *b)
@@ -820,6 +816,107 @@ static enum image_load_result load_bmp(const char *path, uint32_t file_size,
     return state.row == height ? IMAGE_LOAD_OK : IMAGE_LOAD_UNSUPPORTED;
 }
 
+/* JPEG. An upright picture goes to the resizer row by row. A photo that the camera marked as turned or mirrored
+ * is first put the right way up in memory, at the reduced size it was decoded at */
+#define JPEG_HEAD_BYTES (256u * 1024u)     /* holds everything before the picture's size */
+
+typedef struct {
+    resize_state_t resize;
+    uint32_t w, h;                  /* as decoded */
+    int orient;
+    uint8_t *turned;                /* BGR, the right way up */
+    uint8_t *line;                  /* one BGRX row */
+} jpeg_state_t;
+
+static void jpeg_row(void *context, const uint8_t *rgba, uint32_t y)
+{
+    jpeg_state_t *state = (jpeg_state_t *)context;
+    if (state->orient == 1) {
+        for (uint32_t x = 0; x < state->w; ++x) {
+            state->line[4u * x] = rgba[4u * x + 2u];
+            state->line[4u * x + 1u] = rgba[4u * x + 1u];
+            state->line[4u * x + 2u] = rgba[4u * x];
+        }
+        resize_row(state->line, y, state->w, 0, y, 1, 1, NULL, &state->resize);
+        return;
+    }
+    for (uint32_t x = 0; x < state->w; ++x) {
+        uint32_t right = state->w - 1u - x, below = state->h - 1u - y, to_x, to_y;
+        switch (state->orient) {
+        case 2: to_x = right; to_y = y; break;
+        case 3: to_x = right; to_y = below; break;
+        case 4: to_x = x; to_y = below; break;
+        case 5: to_x = y; to_y = x; break;
+        case 6: to_x = below; to_y = x; break;
+        case 7: to_x = below; to_y = right; break;
+        default: to_x = y; to_y = right; break;    /* 8 */
+        }
+        uint8_t *out = state->turned + ((size_t)to_y * state->resize.src_w + to_x) * 3u;
+        out[0] = rgba[4u * x + 2u];
+        out[1] = rgba[4u * x + 1u];
+        out[2] = rgba[4u * x];
+    }
+}
+
+static enum image_load_result load_jpg(const char *path, uint32_t file_size, bool thumb)
+{
+    themer_jpg_info_t info;
+    uint32_t head_size = LV_MIN(file_size, JPEG_HEAD_BYTES);
+    uint8_t *file = (uint8_t *)hb_os_alloc(head_size);
+    if (!file) return IMAGE_LOAD_NO_MEMORY;
+    bool known = hb_fs_read(path, file, head_size) == head_size &&
+                 themer_jpg_info(file, head_size, &info) == THEMER_JPG_OK;
+    hb_os_free(file);       /* the canvas stays, so it goes first */
+    if (!known) return IMAGE_LOAD_UNSUPPORTED;
+    if ((uint64_t)info.w * info.h > MAX_SOURCE_PIXELS) return IMAGE_LOAD_TOO_LARGE;
+
+    bool sideways = info.orient >= 5;
+    uint32_t full_w = sideways ? info.h : info.w, full_h = sideways ? info.w : info.h;
+    jpeg_state_t state;
+    uint32_t out_w, out_h;
+    resize_begin(&state.resize, full_w, full_h, &out_w, &out_h);
+    /* The smallest size that still has a source pixel for every pixel shown */
+    uint32_t need_w = thumb ? THUMB_W : out_w, need_h = thumb ? THUMB_H : out_h;
+    int n = 1;
+    while (n < 8 && (state.resize.crop_w * (uint32_t)n < need_w * 8u ||
+                     state.resize.crop_h * (uint32_t)n < need_h * 8u))
+        n *= 2;
+    state.w = (info.w * (uint32_t)n + 7u) / 8u;
+    state.h = (info.h * (uint32_t)n + 7u) / 8u;
+    state.orient = info.orient;
+    uint32_t shown_w = sideways ? state.h : state.w, shown_h = sideways ? state.w : state.h;
+    resize_begin(&state.resize, shown_w, shown_h, &out_w, &out_h);
+    state.resize.bmp_pixel = state.orient == 1 ? 4u : 3u;
+    if (!canvas_open(out_w, out_h, thumb)) return IMAGE_LOAD_NO_MEMORY;
+
+    enum image_load_result result = IMAGE_LOAD_NO_MEMORY;
+    state.turned = state.line = NULL;
+    file = (uint8_t *)hb_os_alloc(file_size);
+    if (!file) return IMAGE_LOAD_NO_MEMORY;
+    if (state.orient == 1) {
+        state.line = (uint8_t *)hb_os_alloc(state.w * 4u);
+        if (!state.line) goto done;
+    } else {
+        state.turned = (uint8_t *)hb_os_alloc((size_t)shown_w * shown_h * 3u);
+        if (!state.turned) goto done;
+    }
+    if (hb_fs_read_chunked(path, file, file_size) != file_size) {
+        result = IMAGE_LOAD_UNSUPPORTED;
+        goto done;
+    }
+    int status = themer_jpg_decode(file, file_size, n, jpeg_row, &state);
+    result = status == THEMER_JPG_OK ? IMAGE_LOAD_OK :
+             status == THEMER_JPG_NO_MEMORY ? IMAGE_LOAD_NO_MEMORY : IMAGE_LOAD_UNSUPPORTED;
+    if (result == IMAGE_LOAD_OK && state.turned)
+        for (uint32_t y = 0; y < shown_h; ++y)
+            resize_row(state.turned + (size_t)y * shown_w * 3u, y, shown_w, 0, y, 1, 1, NULL, &state.resize);
+done:
+    hb_os_free(state.turned);
+    hb_os_free(state.line);
+    hb_os_free(file);
+    return result;
+}
+
 /* Fills the canvas. After any other result than IMAGE_LOAD_OK there is none */
 static enum image_load_result load_image(const char *path, bool thumb)
 {
@@ -836,6 +933,8 @@ static enum image_load_result load_image(const char *path, bool thumb)
         result = load_png(path, file_size, head, thumb);
     else if (head[0] == 'B' && head[1] == 'M')
         result = load_bmp(path, file_size, head, thumb);
+    else if (head[0] == 0xffu && head[1] == 0xd8u)
+        result = load_jpg(path, file_size, thumb);
     if (result != IMAGE_LOAD_OK) canvas_close();
     return result;
 }
@@ -1769,7 +1868,7 @@ static void show_wallpaper_list(void)
         if (s_thumb_pixels) s_thumb_bytes = (uint32_t)s_count * THUMB_BYTES;
     }
     for (int i = 0; s_thumb_pixels && i < s_count; ++i) {
-        if (s_thumb_ready[i] || !is_supported_name(s_names[i])) continue;
+        if (s_thumb_ready[i] || !is_wallpaper_name(s_names[i])) continue;
         char path[WALLPAPER_PATH_CAPACITY];
         make_wallpaper_path(i, path);
         if (load_image(path, true) != IMAGE_LOAD_OK) continue;
@@ -1857,7 +1956,7 @@ static void show_wallpaper_list(void)
             lv_obj_align(thumb, LV_ALIGN_LEFT_MID, 9, 0);
         } else {
             lv_obj_t *thumb = make_text(row,
-                is_supported_name(s_names[i]) ? LV_SYMBOL_IMAGE : LV_SYMBOL_WARNING,
+                is_wallpaper_name(s_names[i]) ? LV_SYMBOL_IMAGE : LV_SYMBOL_WARNING,
                 0x8E8E93, &lv_font_montserrat_16);
             lv_obj_set_size(thumb, 42, 58);
             lv_obj_align(thumb, LV_ALIGN_LEFT_MID, 9, 0);
@@ -1898,7 +1997,7 @@ static void show_wallpaper_preview(void)
      * available heap block. The list has already been cleaned above */
     char path[WALLPAPER_PATH_CAPACITY];
     make_wallpaper_path(s_selected, path);
-    enum image_load_result result = is_supported_name(s_names[s_selected]) ?
+    enum image_load_result result = is_wallpaper_name(s_names[s_selected]) ?
         load_image(path, false) : IMAGE_LOAD_UNSUPPORTED;
 
     s_image = lv_image_create(s_root_screen);
@@ -1937,7 +2036,7 @@ static void show_wallpaper_preview(void)
             lv_label_set_text_fmt(error, "PNG decode failed (%u)",
                                   (unsigned)s_png_decode_error);
         }
-        if (result == IMAGE_LOAD_TOO_LARGE) {
+        if (result == IMAGE_LOAD_TOO_LARGE && s_png_width) {
             lv_obj_t *memory = lv_label_create(s_root_screen);
             lv_obj_set_style_text_color(memory, c(0xFFFFFF), 0);
             lv_obj_set_style_text_font(memory, &lv_font_montserrat_14, 0);
