@@ -1,5 +1,5 @@
 /* Themer
- * Version 5
+ * Version 5.1
  *
  * Custom themes for iPod nano
  *
@@ -1774,7 +1774,7 @@ static void show_home(void)
                                         &lv_font_montserrat_14);
     lv_obj_align(icons_chevron, LV_ALIGN_RIGHT_MID, -4, 0);
 
-    lv_obj_t *version = make_text(s_root_screen, "Version 5", 0x636366,
+    lv_obj_t *version = make_text(s_root_screen, "Version 5.1", 0x636366,
                                   &lv_font_montserrat_14);
     lv_obj_set_width(version, 240);
     lv_obj_set_style_text_align(version, LV_TEXT_ALIGN_CENTER, 0);

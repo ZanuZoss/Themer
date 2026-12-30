@@ -8,9 +8,13 @@
 #include <string.h>
 
 #include "resident_extension.h"
+#include "home_order_extension.h"
 
 #define RESIDENT_PATH       "/Library/resident.hbapp"
 #define BACKUP_PATH         "/Library/resident.hbapp.themer-v10.bak"
+/* The resident before only the Home Screen add-on was added or updated */
+#define HOME_BACKUP_PATH    "/Library/resident.hbapp.themer-home.bak"
+#define MAX_RESIDENT_SPAN   (512u * 1024u)  /* the loader takes up to 1 MB */
 #define HRL1_MAGIC          0x314c5248u
 #define HBVR_MAGIC          0x52564248u
 #define THEMER_BMH_TOTAL    (32u + 4u + 252u * 4u + 240u * 432u)
@@ -158,6 +162,78 @@ static bool unwrap_legacy_themer_bridge(const uint8_t *image, uint32_t image_n,
     return true;
 }
 
+/* The slot through which an installed V10 bridge calls the registration it
+ * replaced */
+static bool find_themer_slot(const uint8_t *image, uint32_t image_n,
+                             uint32_t wrapper, uint32_t *slot)
+{
+    if (wrapper < THEMER_EXTENSION_WRAPPER_OFFSET) return false;
+    uint32_t start = wrapper - THEMER_EXTENSION_WRAPPER_OFFSET;
+    uint32_t at = start + THEMER_EXTENSION_TARGET_SLOT_OFFSET;
+    /* ldr.w ip, [pc, #24]; ldr.w ip, [ip]; blx ip; the literal is the slot */
+    if ((at & 3u) || at + 4u > image_n || wrapper + 0x34u > image_n ||
+        rd16(image + wrapper) != 0xb50fu ||
+        rd32(image + wrapper + 0x14u) != 0xc018f8dfu ||
+        rd32(image + wrapper + 0x18u) != 0xc000f8dcu ||
+        rd16(image + wrapper + 0x1cu) != 0x47e0u ||
+        rd32(image + wrapper + 0x30u) != at)
+        return false;
+    uint32_t target = rd32(image + at);
+    if (!(target & 1u) || (target & ~1u) >= image_n) return false;
+    *slot = at;
+    return true;
+}
+
+/* The Home Screen add-on (home_order/) starts its record with this text, then
+ * version, start and next: the registration call it replaced */
+#define HOME_MARK     "THEMER_HOME_ORDER_RECORD"
+#define HOME_MARK_N   24u
+#define HOME_VERSION  (HOME_ORDER_RECORD_OFFSET + HOME_MARK_N)
+#define HOME_START    (HOME_VERSION + 4u)
+#define HOME_NEXT     (HOME_VERSION + 8u)
+
+/* The one in use is the last one: an update is appended, too */
+static bool find_home_record(const uint8_t *image, uint32_t image_n,
+                             uint32_t *record)
+{
+    if (image_n < HOME_MARK_N + 12u) return false;
+    for (uint32_t at = (image_n - HOME_MARK_N - 12u) & ~3u;; at -= 4u) {
+        if (memcmp(image + at, HOME_MARK, HOME_MARK_N) == 0) {
+            *record = at;
+            return true;
+        }
+        if (!at) return false;
+    }
+}
+
+/* Copy an add-on's image to `start`, and its relocations. The header and the
+ * offsets were checked by extension_ok() */
+static void place_extension(uint8_t *image, uint32_t start,
+                            const uint8_t *extension, uint32_t *relocs)
+{
+    uint32_t image_n = rd32(extension + 8u), reloc_n = rd32(extension + 16u);
+    memcpy(image + start, extension + 24u, image_n);
+    for (uint32_t i = 0; i < reloc_n; ++i) {
+        uint32_t off = rd32(extension + 24u + image_n + i * 4u);
+        wr32(image + start + off, rd32(image + start + off) + start);
+        relocs[i] = start + off;
+    }
+}
+
+static bool extension_ok(const uint8_t *extension, uint32_t size)
+{
+    if (rd32(extension) != HRL1_MAGIC) return false;
+    uint32_t image_n = rd32(extension + 8u), reloc_n = rd32(extension + 16u);
+    if (!image_n || image_n > rd32(extension + 12u) || image_n > size - 24u ||
+        reloc_n > (size - 24u - image_n) / 4u ||
+        rd32(extension + 4u) >= image_n)
+        return false;
+    for (uint32_t i = 0; i < reloc_n; ++i)
+        if (rd32(extension + 24u + image_n + i * 4u) + 4u > image_n)
+            return false;
+    return true;
+}
+
 static bool write_stream(const char *path, const uint8_t *data, uint32_t size)
 {
     if (!hb_fs_stream_open(path)) return false;
@@ -186,7 +262,7 @@ static int patch_resident(void)
     if (rd32(old) != HRL1_MAGIC) { hb_os_free(old); return PATCH_UNSUPPORTED; }
     uint32_t old_image_n = rd32(old + 8u), old_span = rd32(old + 12u);
     uint32_t old_reloc_n = rd32(old + 16u);
-    if (old_image_n < 4u || old_image_n > old_span || old_span > 256u * 1024u ||
+    if (old_image_n < 4u || old_image_n > old_span || old_span > MAX_RESIDENT_SPAN ||
         old_reloc_n > 8192u || old_image_n > resident_n - 24u ||
         old_reloc_n > (resident_n - 24u - old_image_n) / 4u) {
         hb_os_free(old);
@@ -209,11 +285,8 @@ static int patch_resident(void)
 
     /* don't touse those V4-10, it's needed for testing on my side */
     const uint8_t *image = old + 24u;
-    if (contains_bytes(image, old_image_n, "THEMER_V10_ICONS_10",
-                       (uint32_t)(sizeof("THEMER_V10_ICONS_10") - 1u))) {
-        hb_os_free(old);
-        return PATCH_ALREADY_PRESENT;
-    }
+    bool add_themer = !contains_bytes(image, old_image_n, "THEMER_V10_ICONS_10",
+                       (uint32_t)(sizeof("THEMER_V10_ICONS_10") - 1u));
     bool upgrade_previous =
         contains_bytes(image, old_image_n, "THEMER_V4_RESTORE_4", 19u) ||
         contains_bytes(image, old_image_n, "THEMER_V5_RESTORE_5", 19u) ||
@@ -221,7 +294,14 @@ static int patch_resident(void)
         contains_bytes(image, old_image_n, "THEMER_V7_RESTORE_7", 19u) ||
         contains_bytes(image, old_image_n, "THEMER_V8_RESTORE_8", 19u) ||
         contains_bytes(image, old_image_n, "THEMER_V9_RESTORE_9", 19u);
-    if (contains_bytes(image, old_image_n, "WPBOOT  ", 8u) && !upgrade_previous) {
+    if (contains_bytes(image, old_image_n, "WPBOOT  ", 8u) && !upgrade_previous)
+        add_themer = false;
+
+    uint32_t home_record = 0;
+    bool has_home = find_home_record(image, old_image_n, &home_record);
+    bool add_home = !has_home ||
+        rd32(image + home_record + HOME_MARK_N) < HOME_ORDER_VERSION;
+    if (!add_themer && !add_home) {
         hb_os_free(old);
         return PATCH_ALREADY_PRESENT;
     }
@@ -232,7 +312,9 @@ static int patch_resident(void)
         return PATCH_UNSUPPORTED;
     }
     uint32_t unwrapped_target = 0;
-    if (upgrade_previous) {
+    if (!add_themer) {
+        /* The call goes to Themer's bridge, or straight to the original */
+    } else if (upgrade_previous) {
         if (!unwrap_legacy_themer_bridge(image, old_image_n, original_target,
                                          &unwrapped_target)) {
             hb_os_free(old);
@@ -243,60 +325,98 @@ static int patch_resident(void)
                                            &unwrapped_target)) {
         original_target = unwrapped_target;
     }
-    if (rd32(themer_extension) != HRL1_MAGIC) {
+    if (!extension_ok(themer_extension, THEMER_EXTENSION_SIZE) ||
+        !extension_ok(home_order_extension, HOME_ORDER_SIZE)) {
         hb_os_free(old);
         return PATCH_UNSUPPORTED;
     }
 
-    uint32_t ext_image_n = rd32(themer_extension + 8u);
-    uint32_t ext_span = rd32(themer_extension + 12u);
-    uint32_t ext_reloc_n = rd32(themer_extension + 16u);
-    uint32_t wrapper_off = THEMER_EXTENSION_WRAPPER_OFFSET;
-    uint32_t target_slot_off = THEMER_EXTENSION_TARGET_SLOT_OFFSET;
-    if (!ext_image_n || ext_image_n > ext_span ||
-        ext_reloc_n > (THEMER_EXTENSION_SIZE - 24u - ext_image_n) / 4u ||
-        wrapper_off >= ext_image_n || target_slot_off + 4u > ext_image_n) {
-        hb_os_free(old);
-        return PATCH_UNSUPPORTED;
+    /* Layout of the new image: the old one unchanged, then what is missing.
+     * The registration call ends up as: resident -> Themer's bridge -> Home
+     * Screen add-on -> original */
+    uint32_t themer_start = old_span, themer_reloc_n = 0;
+    uint32_t new_image_n = old_image_n, new_span = old_span;
+    if (add_themer) {
+        new_image_n = themer_start + rd32(themer_extension + 8u);
+        new_span = themer_start + rd32(themer_extension + 12u);
+        themer_reloc_n = rd32(themer_extension + 16u) + 1u;
     }
-    uint32_t ext_body_n = 24u + ext_image_n + ext_reloc_n * 4u;
-    if (ext_body_n > THEMER_EXTENSION_SIZE ||
-        rd32(themer_extension + 4u) >= ext_image_n) {
-        hb_os_free(old);
-        return PATCH_UNSUPPORTED;
+    uint32_t home_start = (new_span + 15u) & ~15u, home_reloc_n = 0;
+    if (add_home) {
+        new_image_n = home_start + rd32(home_order_extension + 8u);
+        new_span = home_start + rd32(home_order_extension + 12u);
+        home_reloc_n = rd32(home_order_extension + 16u);
     }
-
-    uint32_t new_image_n = old_span + ext_image_n;
-    uint32_t new_span = old_span + ext_span;
-    uint32_t new_reloc_n = old_reloc_n + ext_reloc_n + 1u;
+    uint32_t new_reloc_n = old_reloc_n + themer_reloc_n + home_reloc_n;
     uint32_t new_trailer_n = 20u;
     uint32_t new_size = 24u + new_image_n + new_reloc_n * 4u + new_trailer_n;
+    if (new_span > MAX_RESIDENT_SPAN || new_size > MAX_RESIDENT_SPAN) {
+        hb_os_free(old);
+        return PATCH_UNSUPPORTED;
+    }
+
+    /* Which existing pointer or call the Home Screen add-on takes over */
+    uint32_t home_slot = 0;
+    if (add_home) {
+        if (has_home) {
+            /* An update: find what calls the installed version */
+            uint32_t start = rd32(image + home_record + HOME_MARK_N + 4u);
+            uint32_t next = rd32(image + home_record + HOME_MARK_N + 8u);
+            if (!(next & 1u) || (next & ~1u) >= old_image_n) {
+                hb_os_free(old);
+                return PATCH_UNSUPPORTED;
+            }
+            unwrapped_target = next & ~1u;
+            if (original_target != (start & ~1u) &&
+                (add_themer ||
+                 !find_themer_slot(image, old_image_n, original_target, &home_slot) ||
+                 rd32(image + home_slot) != start)) {
+                hb_os_free(old);
+                return PATCH_UNSUPPORTED;
+            }
+        } else {
+            unwrapped_target = original_target;
+            if (!add_themer &&
+                find_themer_slot(image, old_image_n, original_target, &home_slot))
+                unwrapped_target = rd32(image + home_slot) & ~1u;
+        }
+    }
+
     uint8_t *updated = (uint8_t *)hb_os_alloc(new_size);
     if (!updated) { hb_os_free(old); return PATCH_NO_MEMORY; }
     memset(updated, 0, new_size);
     memcpy(updated, old, 24u);
     memcpy(updated + 24u, image, old_image_n);
-    memcpy(updated + 24u + old_span, themer_extension + 24u, ext_image_n);
 
     uint8_t *updated_image = updated + 24u;
-    if (!encode_thumb_bl(updated_image, call_off, old_span + wrapper_off)) {
+    uint8_t *relocs = updated + 24u + new_image_n;
+    uint32_t *reloc_words = (uint32_t *)relocs;
+    memcpy(relocs, old + 24u + old_image_n, old_reloc_n * 4u);
+    bool connected = true;
+    if (add_themer) {
+        uint32_t slot = themer_start + THEMER_EXTENSION_TARGET_SLOT_OFFSET;
+        place_extension(updated_image, themer_start, themer_extension,
+                        reloc_words + old_reloc_n);
+        connected = encode_thumb_bl(updated_image, call_off,
+                                    themer_start + THEMER_EXTENSION_WRAPPER_OFFSET);
+        wr32(updated_image + slot, original_target | 1u);
+        reloc_words[old_reloc_n + themer_reloc_n - 1u] = slot;
+        home_slot = slot;
+    }
+    if (add_home) {
+        place_extension(updated_image, home_start, home_order_extension,
+                        reloc_words + old_reloc_n + themer_reloc_n);
+        uint32_t start = rd32(updated_image + home_start + HOME_START);
+        wr32(updated_image + home_start + HOME_NEXT, unwrapped_target | 1u);
+        if (home_slot)
+            wr32(updated_image + home_slot, start);
+        else
+            connected = connected &&
+                        encode_thumb_bl(updated_image, call_off, start & ~1u);
+    }
+    if (!connected) {
         hb_os_free(updated); hb_os_free(old); return PATCH_UNSUPPORTED;
     }
-    wr32(updated_image + old_span + target_slot_off, original_target | 1u);
-
-    uint8_t *relocs = updated + 24u + new_image_n;
-    memcpy(relocs, old + 24u + old_image_n, old_reloc_n * 4u);
-    uint32_t *reloc_words = (uint32_t *)relocs;
-    for (uint32_t i = 0; i < ext_reloc_n; ++i) {
-        uint32_t off = rd32(themer_extension + 24u + ext_image_n + i * 4u);
-        if (off + 4u > ext_image_n) {
-            hb_os_free(updated); hb_os_free(old); return PATCH_UNSUPPORTED;
-        }
-        uint32_t value = rd32(updated_image + old_span + off);
-        wr32(updated_image + old_span + off, value + old_span);
-        reloc_words[old_reloc_n + i] = old_span + off;
-    }
-    reloc_words[new_reloc_n - 1u] = old_span + target_slot_off;
 
     /* Preserve prior resident metadata and append the checksum expected by the
      * NanoApps loader. Version stays unchanged: this is an additive extension */
@@ -313,8 +433,12 @@ static int patch_resident(void)
     wr32(updated + 16u, new_reloc_n);
     wr32(updated + new_size - 4u, fnv1a(updated, new_size - 4u));
 
-    bool backed_up = hb_fs_write(BACKUP_PATH, old, resident_n);
+    bool backed_up = hb_fs_write(add_themer ? BACKUP_PATH : HOME_BACKUP_PATH,
+                                 old, resident_n);
     bool ok = backed_up && write_stream(RESIDENT_PATH, updated, new_size);
+    /* Read it back over the copy in memory: its checksum is its last word */
+    if (ok) ok = hb_fs_read_chunked(RESIDENT_PATH, updated, new_size) == new_size &&
+                 fnv1a(updated, new_size - 4u) == rd32(updated + new_size - 4u);
     if (!ok) (void)write_stream(RESIDENT_PATH, old, resident_n);
     int result = ok ? PATCH_INSTALLED : PATCH_IO_ERROR;
     hb_os_free(updated);

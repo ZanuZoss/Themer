@@ -30,6 +30,8 @@ Everything stays even after restarting the iPod.
 - Change system colors.
 - Adjust wallpaper crop with pinch and drag.
 - Changes persist after restarting the iPod.
+- Keeps your Home Screen arrangement after restarting the iPod.
+- Removes what deleted apps leave behind in `/Data`.
 - No IPSW restoring required.
 
 ## Download and install
@@ -44,6 +46,8 @@ Everything stays even after restarting the iPod.
   </a>
 </p>
 
+This is version 5.1.
+
 ### To install Themer manually:
 
 1. Connect the iPod to your computer and open it in **Finder** (Mac) or **File Explorer** (Windows).
@@ -52,6 +56,14 @@ Everything stays even after restarting the iPod.
 4. Open the `Apps` folder from the extracted ZIP and copy the complete `Themer.nanoapp` folder into the iPod's `Apps` folder. Then open the `Data` folder from the extracted ZIP and copy the complete `Themer` folder into the iPod's `Data` folder.
 5. Eject the iPod using **Finder** or **Safely Remove Hardware**. Wait until it is no longer mounted before disconnecting it.
 6. Return to the **Home Screen**. Themer should appear as an app icon. If the Home Screen has not refreshed, open **Settings** and return to **Home**.
+7. Open Themer once, wait until its menu appears, then restart the iPod. This turns on the parts that work outside the app: icons, wallpaper and the Home Screen arrangement.
+
+### To update from version 5:
+
+1. Copy only the new `Themer.nanoapp` folder into the iPod's `Apps` folder and replace the old one. Do not copy the `Data` folder from the ZIP: replacing the one on the iPod would delete your wallpapers, icons and settings.
+2. Eject the iPod, open Themer once, wait until its menu appears, then restart the iPod.
+
+Themer adds its parts to `/Library/resident.hbapp` when it is opened. It keeps a copy of the previous file next to it (`resident.hbapp.themer-v10.bak` or `resident.hbapp.themer-home.bak`). After you reinstall or update NanoApps, open Themer and restart again.
 
 ## To add Wallpapers
 
@@ -82,6 +94,20 @@ Everything stays even after restarting the iPod.
 2. Tap **App Icons**, then select **Choose Icon Pack**.
 3. Choose the folder with the icon pack you want to use, then tap **Apply**. Tap **Cancel** to leave the app icons unchanged.
 
+## Home Screen arrangement
+
+Arrange your apps as usual. The arrangement is saved every time you change it and comes back after a restart, there is nothing to set up. Open Themer once after installing or updating it, then restart the iPod to turn this on.
+
+- When you delete an app, the apps after it move up.
+- New apps are added at the end.
+- If you chose a startup default in the Layouts app, that is used until you move an app. Layouts ignores changes during the first 30 seconds or so after startup, and every change restarts that wait, so give it a moment before moving anything. Your saved layouts are not changed.
+
+## Deleted apps
+
+When an app has been gone for two startups in a row, Themer deletes its themed icon and its folder in `/Data` (the one with the app's name), **including saved games and other files in it**. To keep them, copy the folder to your computer before deleting the app.
+
+These folders are never deleted: `Notes`, `Paint`, `Passwords`, `Contacts`, `Calendar`, `Reminders`, `Wallet`, `Books`, `CountdownDays`, `Themer`, `Settings`, `Tethering` and `HomeSnapshots`.
+
 ## What does "image too large" or "black icon" mean?
 
 If you try to open a wallpaper and see `This image is too large to open`, or an image shows up as a black icon, try using a lower resolution or smaller file size, or delete some existing wallpapers or icons.
@@ -103,7 +129,7 @@ python3 -m pip install pyelftools Pillow
 From the repository root, run:
 
 ```sh
-make
+make -C themer
 ```
 
 The app is written to `themer/build/themer.hbapp`.
@@ -126,6 +152,8 @@ Extract the app folder into `Apps` on a compatible iPod and eject it safely.
 
 ```text
 themer/          Main Themer source, metadata and app icon
+  home_order/    Home Screen add-on: arrangement and deleted apps
+  tests/         Tests that run on a computer
 build-support/
   sdk/           NanoApps SDK and build support
   lvgl/          LVGL source with the included LodePNG changes
@@ -135,6 +163,12 @@ build-support/
 Start with [themer.c](themer/themer.c) for the main menu, wallpapers and system colors.
 
 [themer_icons.c](themer/themer_icons.c) contains the icon browser and icon pack UI.
+
+[themer_v4_patcher.c](themer/themer_v4_patcher.c) adds Themer's parts to `/Library/resident.hbapp`.
+
+[home_order.c](themer/home_order/home_order.c) is one of them. It is built into the app as `themer/home_order_extension.h`; run `make -C themer/home_order` after changing it. Its layout code is based on Layouts for [NanoApps](https://github.com/nfzerox/NanoApps).
+
+Run the tests with `python3 themer/tests/test_patcher.py` and, with `unicorn` installed, `python3 themer/tests/test_home_order.py`.
 
 `themer_assets.c` contains embedded preview assets.
 
