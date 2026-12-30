@@ -11,11 +11,8 @@
 #include "hb_touch_mb.h"
 #include "hb_sysfx.h"
 #include "lvgl/lvgl.h"
-
-#undef LV_USE_LODEPNG
-#define LV_USE_LODEPNG 1
-#define LODEPNG_NO_COMPILE_ALLOCATORS
-#include "../build-support/lvgl/src/libs/lodepng/lodepng.h"
+#include "themer_memory.h"
+#include "themer_png.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -25,7 +22,7 @@ extern const lv_image_dsc_t themer_zanuzoss_icon;
 extern const lv_image_dsc_t themer_zanuzoss_text;
 extern const lv_font_t lv_font_montserrat_12;
 extern void themer_v4_ensure_resident(void);
-extern void themer_icons_open(lv_obj_t *screen, void (*return_home)(void));
+extern bool themer_icons_open(lv_obj_t *screen, void (*return_home)(void));
 
 #define WALLPAPER_DIR       "/Data/Themer/Wallpapers"
 #define SETTINGS_DIR        "/Data/Themer/Settings"
@@ -40,17 +37,13 @@ extern void themer_icons_open(lv_obj_t *screen, void (*return_home)(void));
 #define FOLDER_PATH_CAPACITY 128
 #define WALLPAPER_PATH_CAPACITY 280
 #define MAX_IMAGE_FILE_BYTES (8u * 1024u * 1024u)
+#define BMP_PIECE_BYTES     16384u
 #define MAX_SOURCE_PIXELS   (16u * 1024u * 1024u)
 #define SCREEN_W            240u
 #define SCREEN_H            432u
 #define SOURCE_CANVAS_W     768u /* 16:9 at screen height for horizontal crop/pan */
 #define SOURCE_CANVAS_H     SCREEN_H
 #define PIXEL_COUNT         (SCREEN_W * SCREEN_H)
-#define PREVIEW_BYTES       (PIXEL_COUNT * 4u)
-#define SOURCE_CANVAS_BYTES (SOURCE_CANVAS_W * SOURCE_CANVAS_H * 4u)
-#define PREVIEW_W           108u
-#define PREVIEW_H           194u
-#define PREVIEW_IMAGE_BYTES (PREVIEW_W * PREVIEW_H * 4u)
 #define THUMB_W             42u
 #define THUMB_H             58u
 #define THUMB_BYTES         (THUMB_W * THUMB_H * 2u)
@@ -208,14 +201,14 @@ static bool s_is_folder[MAX_WALLPAPERS];
 static int s_count;
 static int s_selected;
 static char s_folder_path[FOLDER_PATH_CAPACITY];
-/* Shared by the icon preview while the wallpaper screen is inactive. Keep
- * these in the executable image: the resident's auxiliary heap block can be
- * recycled while saved wallpaper cache buffers are being restored */
-uint8_t s_pixels[PREVIEW_BYTES] __attribute__((aligned(4)));
-uint8_t s_source_pixels[SOURCE_CANVAS_BYTES] __attribute__((aligned(4)));
-static bool s_render_buffers_ready;
+/* The wallpaper screens' block (themer_memory.h): a thumbnail for each list entry, followed by the opened picture
+ * while the preview shows it. NULL thumbnails mean there was no memory for them */
+static uint8_t *s_thumb_pixels;
+static uint32_t s_thumb_bytes;
+/* The picture at screen height, as rows of B, G, R. A canvas for a thumbnail has only the rows it samples */
+static uint8_t *s_canvas;
+static bool s_canvas_is_thumb;
 static uint32_t s_source_w = SCREEN_W, s_source_h = SCREEN_H;
-static uint8_t s_thumb_pixels[MAX_WALLPAPERS][THUMB_BYTES] __attribute__((aligned(4)));
 static lv_image_dsc_t s_thumb_dsc[MAX_WALLPAPERS];
 static bool s_thumb_ready[MAX_WALLPAPERS];
 static bool s_preview_ready;
@@ -233,14 +226,11 @@ static uint32_t s_png_width, s_png_height;
 static bool s_png_idat_joined;
 static uint32_t s_png_reject_reason;
 static uint32_t s_png_decode_error;
-static int16_t s_png_x_first[8192], s_png_x_last[8192];
-static int16_t s_png_y_first[8192], s_png_y_last[8192];
 static lv_obj_t *s_gesture_label;
 static uint32_t s_readout_zoom;
 static int s_readout_fingers = -1;
 static uint32_t s_rendered_zoom;
 static int32_t s_rendered_pan_x, s_rendered_pan_y;
-static lv_image_dsc_t s_image_dsc;
 static lv_obj_t *s_image;
 static lv_obj_t *s_message;
 static lv_obj_t *s_root_screen;
@@ -435,6 +425,8 @@ static void restore_folder(void)
 static void scan_wallpapers(void)
 {
     s_count = 0;
+    s_thumb_bytes = 0;      /* show_wallpaper_list makes new ones */
+    s_thumb_pixels = NULL;
     memset(s_thumb_ready, 0, sizeof(s_thumb_ready));
     hb_fs_mkdir("/Data/Themer");
     hb_fs_mkdir(WALLPAPER_DIR);
@@ -483,86 +475,6 @@ static uint32_t be32(const uint8_t *p)
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-static void put_be32(uint8_t *p, uint32_t value)
-{
-    p[0] = (uint8_t)(value >> 24);
-    p[1] = (uint8_t)(value >> 16);
-    p[2] = (uint8_t)(value >> 8);
-    p[3] = (uint8_t)value;
-}
-
-/* Collapse consecutive IDAT chunks in the already allocated input buffer.
- * This preserves image bytes and CRC while avoiding LodePNG's extra compressed
- * data copy, which otherwise costs almost 1 MB on the Nano */
-static bool png_coalesce_idat(uint8_t *file, uint32_t *size)
-{
-    uint32_t pos = 8u, count = 0, total = 0, last_end = 0;
-    uint32_t first = 0;
-    while (pos <= *size && *size - pos >= 12u) {
-        uint32_t chunk_size = be32(file + pos);
-        if (chunk_size > *size - pos - 12u) return false;
-        if (memcmp(file + pos + 4u, "IDAT", 4u) == 0) {
-            if (count && pos != last_end) return false;
-            if (!count) first = pos;
-            if (total > UINT32_MAX - chunk_size) return false;
-            ++count;
-            total += chunk_size;
-            last_end = pos + chunk_size + 12u;
-        }
-        if (memcmp(file + pos + 4u, "IEND", 4u) == 0) break;
-        pos += chunk_size + 12u;
-    }
-    if (count == 0u) return false;
-    if (count == 1u) return true;
-
-    uint32_t dst = first + 8u;
-    pos = first;
-    while (pos < last_end) {
-        uint32_t chunk_size = be32(file + pos);
-        if (memcmp(file + pos + 4u, "IDAT", 4u) != 0) break;
-        memmove(file + dst, file + pos + 8u, chunk_size);
-        dst += chunk_size;
-        pos += chunk_size + 12u;
-    }
-    uint32_t tail_dst = first + total + 12u;
-    memmove(file + tail_dst, file + last_end, *size - last_end);
-    put_be32(file + first, total);
-    memcpy(file + first + 4u, "IDAT", 4u);
-    put_be32(file + first + 8u + total,
-             lodepng_crc32(file + first + 4u, (size_t)total + 4u));
-    *size -= (count - 1u) * 12u;
-    return true;
-}
-
-typedef struct {
-    unsigned color_type;
-    unsigned bitdepth;
-    unsigned palette_count;
-    unsigned key_defined;
-    unsigned key_r, key_g, key_b;
-    unsigned char palette[1024];
-} themer_png_mode_t;
-void themer_lodepng_raw_pixel(const unsigned char *pixels, size_t index,
-                              const themer_png_mode_t *source,
-                              unsigned char rgba[4]);
-typedef void (*themer_png_row_callback)(const unsigned char *row, unsigned row_index,
-                                        unsigned width, unsigned x_start,
-                                        unsigned y_start, unsigned x_step,
-                                        unsigned y_step, const themer_png_mode_t *mode,
-                                        void *context);
-unsigned themer_lodepng_decode_rows(const unsigned char *input, size_t input_size,
-                                    themer_png_mode_t *mode,
-                                    themer_png_row_callback callback, void *context);
-void lodepng_free(void *ptr);
-
-typedef struct {
-    uint32_t src_w, src_h;
-    uint32_t crop_x, crop_y, crop_w, crop_h;
-    uint32_t out_w, out_h;
-    uint8_t previous[SOURCE_CANVAS_W * 4u];
-    bool previous_valid;
-} png_resize_state_t;
-
 static void cover_source_rect(uint32_t src_w, uint32_t src_h,
                               uint32_t *crop_x, uint32_t *crop_y,
                               uint32_t *crop_w, uint32_t *crop_h,
@@ -592,332 +504,340 @@ static void cover_source_rect(uint32_t src_w, uint32_t src_h,
     if (*out_h == 0) *out_h = 1;
 }
 
+/* Rows are asked for in any order; NULL for one the thumbnail does not sample */
+static uint8_t *canvas_row(uint32_t y)
+{
+    if (s_canvas_is_thumb) {
+        uint32_t line = (y * THUMB_H + SCREEN_H - 1u) / SCREEN_H;
+        if (line >= THUMB_H || line * SCREEN_H / THUMB_H != y) return NULL;
+        y = line;
+    }
+    return s_canvas + (size_t)y * s_source_w * 3u;
+}
+
+static bool canvas_open(uint32_t width, uint32_t height, bool thumb)
+{
+    s_source_w = width;
+    s_source_h = height;
+    s_canvas_is_thumb = thumb;
+    uint32_t bytes = width * (thumb ? THUMB_H : height) * 3u;
+    if (thumb) {
+        s_canvas = hb_os_alloc(bytes);
+    } else {
+        uint8_t *block = themer_block_resize(s_thumb_bytes + bytes, s_thumb_bytes);
+        if (!block) {
+            /* The list can make its thumbnails again */
+            s_thumb_bytes = 0;
+            memset(s_thumb_ready, 0, sizeof(s_thumb_ready));
+            block = themer_block_resize(bytes, 0);
+        }
+        s_thumb_pixels = block && s_thumb_bytes ? block : NULL;
+        s_canvas = block ? block + s_thumb_bytes : NULL;
+    }
+    if (s_canvas) memset(s_canvas, 0, bytes);
+    return s_canvas != NULL;
+}
+
+static void canvas_close(void)
+{
+    if (!s_canvas) return;
+    if (s_canvas_is_thumb) {
+        hb_os_free(s_canvas);
+    } else if (!s_thumb_bytes) {
+        themer_block_free();
+    } else {
+        uint8_t *block = themer_block_resize(s_thumb_bytes, s_thumb_bytes);
+        if (block) s_thumb_pixels = block;      /* otherwise the large block stays for now */
+    }
+    s_canvas = NULL;
+}
+
+/* Scales a picture to the canvas from its rows, which arrive one at a time */
+typedef struct {
+    uint32_t src_w, src_h;
+    uint32_t crop_x, crop_y, crop_w, crop_h;
+    uint32_t next;                  /* the canvas row being waited for, counted from the end when bottom_up */
+    bool bottom_up;
+    uint32_t bmp_pixel;             /* bytes per pixel of a BMP row; 0 for PNG */
+    int16_t *map;                   /* interlaced PNG: first and last target of each column, then of each row */
+    uint8_t previous[SOURCE_CANVAS_W * 4u];
+} resize_state_t;
+
+static void resize_begin(resize_state_t *state, uint32_t width, uint32_t height,
+                         uint32_t *out_w, uint32_t *out_h)
+{
+    memset(state, 0, sizeof(*state));
+    state->src_w = width;
+    state->src_h = height;
+    cover_source_rect(width, height, &state->crop_x, &state->crop_y,
+                      &state->crop_w, &state->crop_h, out_w, out_h);
+}
+
 static void png_make_axis_map(uint32_t source_size, uint32_t crop_start,
                               uint32_t crop_size, uint32_t target_size,
-                              int16_t *first, int16_t *last)
+                              int16_t *map)
 {
-    for (uint32_t i = 0; i < source_size; ++i) first[i] = last[i] = -1;
+    for (uint32_t i = 0; i < source_size; ++i) map[2u * i] = map[2u * i + 1u] = -1;
     for (uint32_t target = 0; target < target_size; ++target) {
         uint32_t source = crop_start + (uint32_t)((uint64_t)target * crop_size / target_size);
         if (source >= source_size) source = source_size - 1u;
-        if (first[source] < 0) first[source] = (int16_t)target;
-        last[source] = (int16_t)target;
+        if (map[2u * source] < 0) map[2u * source] = (int16_t)target;
+        map[2u * source + 1u] = (int16_t)target;
     }
 }
 
-static void png_resize_row(const unsigned char *row, unsigned row_index,
-                           unsigned width, unsigned x_start, unsigned y_start,
-                           unsigned x_step, unsigned y_step,
-                           const themer_png_mode_t *mode, void *context)
+/* The two source positions around the center of target pixel i, and the 16-bit weight of the second */
+typedef struct {
+    uint32_t first, second, weight;
+} source_span_t;
+
+static source_span_t source_span(uint32_t i, uint32_t target, uint32_t start,
+                                 uint32_t crop, uint32_t size)
 {
-    png_resize_state_t *state = (png_resize_state_t *)context;
-    if (!state || y_start >= state->src_h) return;
-    if (x_step != 1u || y_step != 1u) {
-        int16_t dy0 = s_png_y_first[y_start], dy1 = s_png_y_last[y_start];
-        if (dy0 < 0 || dy1 < dy0) return;
-        for (uint32_t i = 0; i < width; ++i) {
-            uint32_t sx = x_start + i * x_step;
-            if (sx >= state->src_w) continue;
-            int16_t dx0 = s_png_x_first[sx], dx1 = s_png_x_last[sx];
-            if (dx0 < 0 || dx1 < dx0) continue;
-            uint8_t rgba[4];
-            themer_lodepng_raw_pixel(row, i, mode, rgba);
-            uint8_t b = (uint8_t)((rgba[2] * rgba[3] + 127u) / 255u);
-            uint8_t g = (uint8_t)((rgba[1] * rgba[3] + 127u) / 255u);
-            uint8_t r = (uint8_t)((rgba[0] * rgba[3] + 127u) / 255u);
-            for (int32_t dy = dy0; dy <= dy1; ++dy) {
-                for (int32_t dx = dx0; dx <= dx1; ++dx) {
-                    uint8_t *out = s_source_pixels +
-                        ((size_t)dy * SOURCE_CANVAS_W + (uint32_t)dx) * 4u;
-                    out[0] = b; out[1] = g; out[2] = r;
-                }
-            }
-        }
+    int64_t at = ((int64_t)start << 16) +
+        (int64_t)((((uint64_t)(2u * i + 1u) * crop) << 15) / target) - 32768;
+    if (at < 0) at = 0;
+    source_span_t span = {(uint32_t)(at >> 16), 0, (uint32_t)at & 0xffffu};
+    if (span.first >= size) span.first = size - 1u;
+    span.second = span.first + 1u < size ? span.first + 1u : span.first;
+    return span;
+}
+
+static void source_pixel(const resize_state_t *state, const unsigned char *row, uint32_t x,
+                         const themer_png_mode_t *mode, uint8_t rgba[4])
+{
+    if (!state->bmp_pixel) {
+        themer_lodepng_raw_pixel(row, x, mode, rgba);
         return;
     }
-    if (width != state->src_w || y_start != row_index || y_start >= state->src_h) return;
+    row += x * state->bmp_pixel;
+    rgba[0] = row[2]; rgba[1] = row[1]; rgba[2] = row[0]; rgba[3] = 0xffu;
+}
+
+static uint8_t mix(uint32_t a, uint32_t b, uint32_t weight)
+{
+    return (uint8_t)((a * (65536u - weight) + b * weight) >> 16);
+}
+
+/* Transparent pixels are shown on black */
+static void put_pixel(uint8_t *out, const uint8_t rgba[4])
+{
+    out[0] = (uint8_t)((rgba[2] * rgba[3] + 127u) / 255u);
+    out[1] = (uint8_t)((rgba[1] * rgba[3] + 127u) / 255u);
+    out[2] = (uint8_t)((rgba[0] * rgba[3] + 127u) / 255u);
+}
+
+static void spread_interlaced(resize_state_t *state, const unsigned char *row, unsigned width,
+                              unsigned x_start, unsigned y, unsigned x_step,
+                              const themer_png_mode_t *mode)
+{
+    const int16_t *columns = state->map, *rows = state->map + 2u * (state->src_w + y);
+    if (rows[0] < 0) return;
+    for (uint32_t i = 0; i < width; ++i) {
+        uint32_t sx = x_start + i * x_step;
+        if (sx >= state->src_w || columns[2u * sx] < 0) continue;
+        uint8_t rgba[4];
+        themer_lodepng_raw_pixel(row, i, mode, rgba);
+        for (int32_t dy = rows[0]; dy <= rows[1]; ++dy) {
+            uint8_t *out = canvas_row((uint32_t)dy);
+            if (!out) continue;
+            for (int32_t dx = columns[2u * sx]; dx <= columns[2u * sx + 1u]; ++dx)
+                put_pixel(out + (uint32_t)dx * 3u, rgba);
+        }
+    }
+}
+
+static void resize_row(const unsigned char *row, unsigned row_index,
+                       unsigned width, unsigned x_start, unsigned y_start,
+                       unsigned x_step, unsigned y_step,
+                       const themer_png_mode_t *mode, void *context)
+{
+    resize_state_t *state = (resize_state_t *)context;
+    (void)y_step;
+    if (y_start >= state->src_h) return;
+    if (state->map) {
+        spread_interlaced(state, row, width, x_start, y_start, x_step, mode);
+        return;
+    }
     uint8_t current[SOURCE_CANVAS_W * 4u];
-    for (uint32_t x = 0; x < state->out_w; ++x) {
-        int64_t sx_fp = ((int64_t)state->crop_x << 16) +
-            (int64_t)((((uint64_t)(2u * x + 1u) * state->crop_w) << 15) /
-                      state->out_w) - 32768;
-        if (sx_fp < 0) sx_fp = 0;
-        uint32_t sx0 = (uint32_t)(sx_fp >> 16);
-        if (sx0 >= state->src_w) sx0 = state->src_w - 1u;
-        uint32_t sx1 = sx0 + 1u < state->src_w ? sx0 + 1u : sx0;
-        uint32_t fx = (uint32_t)sx_fp & 0xffffu;
-        uint8_t p0[4], p1[4];
-        themer_lodepng_raw_pixel(row, sx0, mode, p0);
-        themer_lodepng_raw_pixel(row, sx1, mode, p1);
-        for (uint32_t c = 0; c < 4u; ++c)
-            current[x * 4u + c] = (uint8_t)((p0[c] * (65536u - fx) + p1[c] * fx) >> 16);
-    }
-    for (uint32_t y = 0; y < state->out_h; ++y) {
-        int64_t sy_fp = ((int64_t)state->crop_y << 16) +
-            (int64_t)((((uint64_t)(2u * y + 1u) * state->crop_h) << 15) /
-                      state->out_h) - 32768;
-        if (sy_fp < 0) sy_fp = 0;
-        uint32_t sy0 = (uint32_t)(sy_fp >> 16);
-        if (sy0 >= state->src_h) sy0 = state->src_h - 1u;
-        uint32_t sy1 = sy0 + 1u < state->src_h ? sy0 + 1u : sy0;
-        if (sy1 != row_index) continue;
-        uint32_t fy = (uint32_t)sy_fp & 0xffffu;
-        for (uint32_t x = 0; x < state->out_w; ++x) {
-            const uint8_t *top = sy0 == row_index || !state->previous_valid ?
-                current + x * 4u : state->previous + x * 4u;
-            const uint8_t *bottom = current + x * 4u;
-            uint32_t c[4];
+    bool sampled = false;
+    for (; state->next < s_source_h; ++state->next) {
+        uint32_t y = state->bottom_up ? s_source_h - 1u - state->next : state->next;
+        uint8_t *out = canvas_row(y);
+        if (!out) continue;
+        source_span_t rows = source_span(y, s_source_h, state->crop_y, state->crop_h, state->src_h);
+        if (row_index != rows.first && row_index != rows.second) break;
+        if (!sampled) {
+            sampled = true;
+            for (uint32_t x = 0; x < s_source_w; ++x) {
+                source_span_t at = source_span(x, s_source_w, state->crop_x, state->crop_w, state->src_w);
+                uint8_t left[4], right[4];
+                source_pixel(state, row, at.first, mode, left);
+                source_pixel(state, row, at.second, mode, right);
+                for (uint32_t k = 0; k < 4u; ++k)
+                    current[x * 4u + k] = mix(left[k], right[k], at.weight);
+            }
+        }
+        if (row_index != (state->bottom_up ? rows.first : rows.second)) break;  /* its partner comes next */
+        const uint8_t *top = row_index == rows.first ? current : state->previous;
+        const uint8_t *bottom = row_index == rows.second ? current : state->previous;
+        for (uint32_t x = 0; x < s_source_w; ++x) {
+            uint8_t rgba[4];
             for (uint32_t k = 0; k < 4u; ++k)
-                c[k] = (top[k] * (65536u - fy) + bottom[k] * fy) >> 16;
-            uint8_t *out = s_source_pixels +
-                ((size_t)y * SOURCE_CANVAS_W + x) * 4u;
-            out[0] = (uint8_t)((c[2] * c[3] + 127u) / 255u);
-            out[1] = (uint8_t)((c[1] * c[3] + 127u) / 255u);
-            out[2] = (uint8_t)((c[0] * c[3] + 127u) / 255u);
+                rgba[k] = mix(top[x * 4u + k], bottom[x * 4u + k], rows.weight);
+            put_pixel(out + x * 3u, rgba);
         }
     }
-    memcpy(state->previous, current, sizeof(current));
-    state->previous_valid = true;
+    if (sampled) memcpy(state->previous, current, s_source_w * 4u);
 }
 
-static void resample_truecolor(const uint8_t *rgba, uint32_t src_w, uint32_t src_h,
-                               uint32_t channels)
+static enum image_load_result load_png(const char *path, uint32_t file_size,
+                                       const uint8_t head[54], bool thumb)
 {
-    uint32_t crop_x, crop_y, crop_w, crop_h, out_w, out_h;
-    cover_source_rect(src_w, src_h, &crop_x, &crop_y, &crop_w, &crop_h,
-                      &out_w, &out_h);
-    s_source_w = out_w;
-    s_source_h = out_h;
+    uint32_t width = be32(head + 16u), height = be32(head + 20u);
+    uint32_t channels = head[25] == 0u ? 1u : head[25] == 2u ? 3u :
+                        head[25] == 3u ? 1u : head[25] == 4u ? 2u : 4u;
+    bool interlaced = head[28] == 1u;
+    s_png_width = width;
+    s_png_height = height;
+    s_png_decode_error = 0;
+    s_png_reject_reason = 0;
+    s_png_idat_joined = false;
+    s_mem_need = s_mem_largest_need = 0;
+    s_mem_free = hb_os_heap_free();
+    s_mem_largest = hb_os_heap_largest();
+    if (head[28] > 1u) return IMAGE_LOAD_UNSUPPORTED;
+    if (!width || !height || width > 8192u || height > 8192u) s_png_reject_reason |= 1u;
+    if ((uint64_t)width * height > MAX_SOURCE_PIXELS) s_png_reject_reason |= 2u;
+    if (s_png_reject_reason) return IMAGE_LOAD_TOO_LARGE;
 
-    for (uint32_t y = 0; y < out_h; ++y) {
-        int64_t sy_fp = ((int64_t)crop_y << 16) +
-            (int64_t)((((uint64_t)(2u * y + 1u) * crop_h) << 15) / out_h) - 32768;
-        if (sy_fp < 0) sy_fp = 0;
-        uint32_t sy0 = (uint32_t)(sy_fp >> 16);
-        if (sy0 >= src_h) sy0 = src_h - 1u;
-        uint32_t sy1 = sy0 + 1u < src_h ? sy0 + 1u : sy0;
-        uint32_t fy = (uint32_t)sy_fp & 0xffffu;
-        for (uint32_t x = 0; x < out_w; ++x) {
-            int64_t sx_fp = ((int64_t)crop_x << 16) +
-                (int64_t)((((uint64_t)(2u * x + 1u) * crop_w) << 15) / out_w) - 32768;
-            if (sx_fp < 0) sx_fp = 0;
-            uint32_t sx0 = (uint32_t)(sx_fp >> 16);
-            if (sx0 >= src_w) sx0 = src_w - 1u;
-            uint32_t sx1 = sx0 + 1u < src_w ? sx0 + 1u : sx0;
-            uint32_t fx = (uint32_t)sx_fp & 0xffffu;
-            const uint8_t *p00 = rgba + ((size_t)sy0 * src_w + sx0) * channels;
-            const uint8_t *p10 = rgba + ((size_t)sy0 * src_w + sx1) * channels;
-            const uint8_t *p01 = rgba + ((size_t)sy1 * src_w + sx0) * channels;
-            const uint8_t *p11 = rgba + ((size_t)sy1 * src_w + sx1) * channels;
-            uint32_t c[4];
-            for (uint32_t k = 0; k < 3u; ++k) {
-                uint32_t top = (p00[k] * (65536u - fx) + p10[k] * fx) >> 16;
-                uint32_t bot = (p01[k] * (65536u - fx) + p11[k] * fx) >> 16;
-                c[k] = (top * (65536u - fy) + bot * fy) >> 16;
-            }
-            uint32_t alpha = 255u;
-            if (channels == 4u) {
-                uint32_t a0 = (p00[3] * (65536u - fx) + p10[3] * fx) >> 16;
-                uint32_t a1 = (p01[3] * (65536u - fx) + p11[3] * fx) >> 16;
-                alpha = (a0 * (65536u - fy) + a1 * fy) >> 16;
-            }
-            uint8_t *out = s_source_pixels + (y * SOURCE_CANVAS_W + x) * 4u;
-            out[0] = (uint8_t)((c[2] * alpha + 127u) / 255u); /* B */
-            out[1] = (uint8_t)((c[1] * alpha + 127u) / 255u); /* G */
-            out[2] = (uint8_t)((c[0] * alpha + 127u) / 255u); /* R */
-        }
-    }
-}
-
-static enum image_load_result load_source_rgba(const char *path,
-                                                uint8_t **out_rgba,
-                                                uint32_t *out_w,
-                                                uint32_t *out_h,
-                                                bool *lodepng_owned,
-                                                lv_draw_buf_t **png_owner,
-                                                bool *pixels_ready)
-{
-    uint32_t file_size = hb_fs_size(path);
-    *out_rgba = NULL;
-    *lodepng_owned = false;
-    *png_owner = NULL;
-    *pixels_ready = false;
-    if (file_size < 54u || file_size > MAX_IMAGE_FILE_BYTES)
-        return IMAGE_LOAD_UNSUPPORTED;
+    /* The canvas stays, so it goes first: the rest is freed again and must not be left behind a gap */
+    resize_state_t resize;
+    uint32_t out_w, out_h;
+    resize_begin(&resize, width, height, &out_w, &out_h);
+    if (!canvas_open(out_w, out_h, thumb)) return IMAGE_LOAD_NO_MEMORY;
     uint8_t *file = (uint8_t *)hb_os_alloc(file_size);
     if (!file) return IMAGE_LOAD_NO_MEMORY;
-    if (hb_fs_read_chunked(path, file, file_size) != file_size) {
-        hb_os_free(file);
-        return IMAGE_LOAD_UNSUPPORTED;
-    }
+    enum image_load_result result = IMAGE_LOAD_UNSUPPORTED;
+    if (hb_fs_read_chunked(path, file, file_size) != file_size) goto done;
+    s_png_idat_joined = themer_png_join_idat(file, &file_size);
 
-    uint32_t width, height;
-    uint64_t pixel_count;
-    if (file_size >= 33u && file[0] == 0x89u && file[1] == 'P' &&
-        file[2] == 'N' && file[3] == 'G' && file[4] == 0x0du &&
-        file[5] == 0x0au && file[6] == 0x1au && file[7] == 0x0au &&
-        memcmp(file + 12u, "IHDR", 4u) == 0) {
-        width = be32(file + 16u);
-        height = be32(file + 20u);
-        s_png_width = width;
-        s_png_height = height;
-        s_png_decode_error = 0;
-        pixel_count = (uint64_t)width * height;
-        uint32_t channels = file[25] == 0u ? 1u : file[25] == 2u ? 3u :
-                            file[25] == 3u ? 1u : file[25] == 4u ? 2u :
-                            file[25] == 6u ? 4u : 4u;
-        uint64_t raw_row_bytes = ((uint64_t)width * channels * file[24] + 7u) / 8u;
-        bool low_memory_raw = file[28] <= 1u;
-        uint64_t pixel_limit = MAX_SOURCE_PIXELS;
-        bool idat_coalesced = png_coalesce_idat(file, &file_size);
-        s_png_idat_joined = idat_coalesced;
-        uint64_t idat_copy_bytes = idat_coalesced ? 0u : file_size;
-        uint64_t decode_bytes = low_memory_raw ? raw_row_bytes * 2u + 131072u :
-            pixel_count * ((uint64_t)((channels * file[24] + 7u) / 8u) + 4u);
-        uint64_t need = idat_copy_bytes + decode_bytes + 262144u;
-        uint64_t decode_block = low_memory_raw ? raw_row_bytes + 16384u : pixel_count * 4u;
-        /* The file buffer is already allocated when heap_largest is sampled.
-         * Streaming decode needs row sized buffers, not another contiguous
-         * block the size of the input file */
-        uint64_t largest_needed = decode_block + 4096u;
-        s_mem_free = hb_os_heap_free();
-        s_mem_largest = hb_os_heap_largest();
-        s_mem_need = need > UINT32_MAX ? UINT32_MAX : (uint32_t)need;
-        s_mem_largest_need = largest_needed > UINT32_MAX ? UINT32_MAX : (uint32_t)largest_needed;
-        s_png_reject_reason = 0;
-        if (!width || !height || width > 8192u || height > 8192u)
-            s_png_reject_reason |= 1u;
-        if (pixel_count > pixel_limit) s_png_reject_reason |= 2u;
-        if (s_mem_free < need) s_png_reject_reason |= 4u;
-        if (s_mem_largest < largest_needed) s_png_reject_reason |= 8u;
-        if (s_png_reject_reason) {
-            hb_os_free(file);
-            return IMAGE_LOAD_TOO_LARGE;
+    uint32_t row_bytes = (width * channels * head[24] + 7u) / 8u;
+    uint32_t map_bytes = interlaced ? 2u * sizeof(int16_t) * (width + height) : 0u;
+    /* Two rows, the window, the maps, and room for the Huffman tables and everyone else */
+    s_mem_need = row_bytes * 2u + THEMER_PNG_WINDOW + map_bytes + 65536u + 262144u;
+    s_mem_largest_need = LV_MAX(LV_MAX(row_bytes, THEMER_PNG_WINDOW), map_bytes) + 20480u;
+    s_mem_free = hb_os_heap_free();
+    s_mem_largest = hb_os_heap_largest();
+    if (s_mem_free < s_mem_need) s_png_reject_reason |= 4u;
+    if (s_mem_largest < s_mem_largest_need) s_png_reject_reason |= 8u;
+    if (s_png_reject_reason) {
+        result = IMAGE_LOAD_TOO_LARGE;
+        goto done;
+    }
+    if (interlaced) {
+        resize.map = (int16_t *)hb_os_alloc(map_bytes);
+        if (!resize.map) {
+            result = IMAGE_LOAD_NO_MEMORY;
+            goto done;
         }
-        unsigned png_w = 0, png_h = 0;
-        unsigned char *decoded = NULL;
-        if (low_memory_raw) {
-            themer_png_mode_t mode;
-            png_resize_state_t resize;
-            memset(&resize, 0, sizeof(resize));
-            resize.src_w = width;
-            resize.src_h = height;
-            cover_source_rect(width, height, &resize.crop_x, &resize.crop_y,
-                              &resize.crop_w, &resize.crop_h,
-                              &resize.out_w, &resize.out_h);
-            s_source_w = resize.out_w;
-            s_source_h = resize.out_h;
-            if (file[28] == 1u) {
-                png_make_axis_map(width, resize.crop_x, resize.crop_w, resize.out_w,
-                                  s_png_x_first, s_png_x_last);
-                png_make_axis_map(height, resize.crop_y, resize.crop_h, resize.out_h,
-                                  s_png_y_first, s_png_y_last);
-            }
-            memset(s_source_pixels, 0, SOURCE_CANVAS_BYTES);
-            unsigned error = themer_lodepng_decode_rows(file, file_size, &mode,
-                png_resize_row, &resize);
-            hb_os_free(file);
-            s_png_decode_error = error;
-            if (error == 83u) return IMAGE_LOAD_NO_MEMORY;
-            if (error) return IMAGE_LOAD_UNSUPPORTED;
-            *out_w = width;
-            *out_h = height;
-            *pixels_ready = true;
-            return IMAGE_LOAD_OK;
-        }
-        unsigned error = lodepng_decode32(&decoded, &png_w, &png_h, file, file_size);
-        hb_os_free(file);
-        if (error || !decoded || png_w != width || png_h != height) {
-                if (decoded) lodepng_free(decoded);
-            return IMAGE_LOAD_UNSUPPORTED;
-        }
-        /* This LVGL fork returns an owned draw buffer, not a raw pixel pointer */
-        *png_owner = (lv_draw_buf_t *)decoded;
-        *out_rgba = (uint8_t *)(*png_owner)->data;
-        *out_w = width;
-        *out_h = height;
-        *lodepng_owned = true;
-        return IMAGE_LOAD_OK;
+        png_make_axis_map(width, resize.crop_x, resize.crop_w, out_w, resize.map);
+        png_make_axis_map(height, resize.crop_y, resize.crop_h, out_h, resize.map + 2u * width);
     }
-
-    if (file[0] != 'B' || file[1] != 'M') {
-        hb_os_free(file);
-        return IMAGE_LOAD_UNSUPPORTED;
-    }
-    uint32_t pixel_offset = le32(file + 10u);
-    uint32_t dib_size = le32(file + 14u);
-    if (dib_size < 40u || dib_size > file_size - 14u) {
-        hb_os_free(file);
-        return IMAGE_LOAD_UNSUPPORTED;
-    }
-    int32_t signed_w = (int32_t)le32(file + 18u);
-    int32_t signed_h = (int32_t)le32(file + 22u);
-    uint16_t planes = le16(file + 26u);
-    uint16_t bpp = le16(file + 28u);
-    uint32_t compression = le32(file + 30u);
-    if (signed_w <= 0 || signed_h == 0 || signed_h == INT32_MIN ||
-        planes != 1u || (bpp != 24u && bpp != 32u) || compression != 0u) {
-        hb_os_free(file);
-        return IMAGE_LOAD_UNSUPPORTED;
-    }
-    width = (uint32_t)signed_w;
-    height = (uint32_t)(signed_h < 0 ? -signed_h : signed_h);
-    pixel_count = (uint64_t)width * height;
-    if (width > 8192u || height > 8192u || pixel_count > MAX_SOURCE_PIXELS) {
-        hb_os_free(file);
-        return IMAGE_LOAD_TOO_LARGE;
-    }
-    uint32_t bytes_per_pixel = bpp / 8u;
-    uint32_t row_stride = (width * bytes_per_pixel + 3u) & ~3u;
-    uint64_t image_bytes = (uint64_t)row_stride * height;
-    if (pixel_offset > file_size || image_bytes > file_size - pixel_offset) {
-        hb_os_free(file);
-        return IMAGE_LOAD_UNSUPPORTED;
-    }
-    if (hb_os_heap_free() < pixel_count * 4u + BMH_TOTAL_BYTES + 262144u) {
-        hb_os_free(file);
-        return IMAGE_LOAD_TOO_LARGE;
-    }
-    uint8_t *rgba = (uint8_t *)hb_os_alloc((uint32_t)(pixel_count * 4u));
-    if (!rgba) {
-        hb_os_free(file);
-        return IMAGE_LOAD_NO_MEMORY;
-    }
-    for (uint32_t y = 0; y < height; ++y) {
-        uint32_t src_y = signed_h > 0 ? height - 1u - y : y;
-        const uint8_t *src = file + pixel_offset + src_y * row_stride;
-        uint8_t *dst = rgba + (size_t)y * width * 4u;
-        for (uint32_t x = 0; x < width; ++x) {
-            dst[x * 4u + 0u] = src[x * bytes_per_pixel + 2u]; /* R */
-            dst[x * 4u + 1u] = src[x * bytes_per_pixel + 1u]; /* G */
-            dst[x * 4u + 2u] = src[x * bytes_per_pixel + 0u]; /* B */
-            dst[x * 4u + 3u] = 0xffu;
-        }
-    }
+    themer_png_mode_t mode;
+    s_png_decode_error = themer_lodepng_decode_rows(file, file_size, &mode, resize_row, &resize);
+    result = s_png_decode_error == 0u ? IMAGE_LOAD_OK :
+             s_png_decode_error == 83u ? IMAGE_LOAD_NO_MEMORY : IMAGE_LOAD_UNSUPPORTED;
+done:
+    hb_os_free(resize.map);
     hb_os_free(file);
-    *out_rgba = rgba;
-    *out_w = width;
-    *out_h = height;
-    return IMAGE_LOAD_OK;
+    return result;
 }
 
-static enum image_load_result load_image_pixels(const char *path)
+typedef struct {
+    resize_state_t resize;
+    uint32_t skip;                  /* bytes left before the pixels */
+    uint32_t stride, filled, row;   /* of the row being collected; row counts in file order */
+    uint8_t *line;
+} bmp_state_t;
+
+static bool bmp_piece(const uint8_t *data, uint32_t size, void *context)
 {
-    uint8_t *rgba = NULL;
-    uint32_t width = 0, height = 0;
-    bool lodepng_owned = false;
-    bool pixels_ready = false;
-    lv_draw_buf_t *png_owner = NULL;
-    enum image_load_result result =
-        load_source_rgba(path, &rgba, &width, &height, &lodepng_owned,
-                         &png_owner, &pixels_ready);
-    if (result != IMAGE_LOAD_OK) return result;
-    if (!pixels_ready) {
-        resample_truecolor(rgba, width, height, 4u);
+    bmp_state_t *state = (bmp_state_t *)context;
+    if (state->skip >= size) {
+        state->skip -= size;
+        return true;
     }
-    if (lodepng_owned) lv_draw_buf_destroy(png_owner);
-    else hb_os_free(rgba);
-    return IMAGE_LOAD_OK;
+    data += state->skip;
+    size -= state->skip;
+    state->skip = 0;
+    while (size && state->row < state->resize.src_h) {
+        uint32_t part = LV_MIN(size, state->stride - state->filled);
+        memcpy(state->line + state->filled, data, part);
+        data += part;
+        size -= part;
+        state->filled += part;
+        if (state->filled < state->stride) break;
+        state->filled = 0;
+        uint32_t y = state->resize.bottom_up ? state->resize.src_h - 1u - state->row : state->row;
+        ++state->row;
+        resize_row(state->line, y, state->resize.src_w, 0, y, 1, 1, NULL, &state->resize);
+    }
+    return state->row < state->resize.src_h;
+}
+
+static enum image_load_result load_bmp(const char *path, uint32_t file_size,
+                                       const uint8_t head[54], bool thumb)
+{
+    uint32_t pixel_offset = le32(head + 10u);
+    uint32_t dib_size = le32(head + 14u);
+    int32_t signed_w = (int32_t)le32(head + 18u);
+    int32_t signed_h = (int32_t)le32(head + 22u);
+    uint16_t bpp = le16(head + 28u);
+    if (dib_size < 40u || dib_size > file_size - 14u ||
+        signed_w <= 0 || signed_h == 0 || signed_h == INT32_MIN ||
+        le16(head + 26u) != 1u || (bpp != 24u && bpp != 32u) || le32(head + 30u) != 0u)
+        return IMAGE_LOAD_UNSUPPORTED;
+    uint32_t width = (uint32_t)signed_w;
+    uint32_t height = (uint32_t)(signed_h < 0 ? -signed_h : signed_h);
+    if (width > 8192u || height > 8192u || (uint64_t)width * height > MAX_SOURCE_PIXELS)
+        return IMAGE_LOAD_TOO_LARGE;
+    bmp_state_t state;
+    uint32_t out_w, out_h;
+    memset(&state, 0, sizeof(state));
+    resize_begin(&state.resize, width, height, &out_w, &out_h);
+    state.resize.bmp_pixel = bpp / 8u;
+    state.resize.bottom_up = signed_h > 0;
+    state.skip = pixel_offset;
+    state.stride = (width * state.resize.bmp_pixel + 3u) & ~3u;
+    if (pixel_offset > file_size || (uint64_t)state.stride * height > file_size - pixel_offset)
+        return IMAGE_LOAD_UNSUPPORTED;
+    if (!canvas_open(out_w, out_h, thumb)) return IMAGE_LOAD_NO_MEMORY;
+    state.line = (uint8_t *)hb_os_alloc(state.stride + BMP_PIECE_BYTES);
+    if (!state.line) return IMAGE_LOAD_NO_MEMORY;
+    hb_fs_read_pieces(path, state.line + state.stride, BMP_PIECE_BYTES, bmp_piece, &state);
+    hb_os_free(state.line);
+    return state.row == height ? IMAGE_LOAD_OK : IMAGE_LOAD_UNSUPPORTED;
+}
+
+/* Fills the canvas. After any other result than IMAGE_LOAD_OK there is none */
+static enum image_load_result load_image(const char *path, bool thumb)
+{
+    static const uint8_t png_magic[8] = {0x89u, 'P', 'N', 'G', 0x0du, 0x0au, 0x1au, 0x0au};
+    uint8_t head[54];
+    uint32_t file_size = hb_fs_size(path);
+    s_png_width = s_png_height = 0;
+    canvas_close();
+    if (file_size < sizeof(head) || file_size > MAX_IMAGE_FILE_BYTES ||
+        hb_fs_read(path, head, sizeof(head)) != sizeof(head))
+        return IMAGE_LOAD_UNSUPPORTED;
+    enum image_load_result result = IMAGE_LOAD_UNSUPPORTED;
+    if (memcmp(head, png_magic, sizeof(png_magic)) == 0 && memcmp(head + 12u, "IHDR", 4u) == 0)
+        result = load_png(path, file_size, head, thumb);
+    else if (head[0] == 'B' && head[1] == 'M')
+        result = load_bmp(path, file_size, head, thumb);
+    if (result != IMAGE_LOAD_OK) canvas_close();
+    return result;
 }
 
 static void make_wallpaper_path(int index, char path[WALLPAPER_PATH_CAPACITY])
@@ -934,75 +854,55 @@ static void make_wallpaper_path(int index, char path[WALLPAPER_PATH_CAPACITY])
     memcpy(path + p, s_names[index], strlen(s_names[index]) + 1u);
 }
 
+/* From either canvas */
 static void make_thumbnail(int index)
 {
-    if (index < 0 || index >= s_count || !is_supported_name(s_names[index])) return;
+    if (!s_thumb_pixels || !s_canvas) return;
+    uint8_t *pixels = s_thumb_pixels + (uint32_t)index * THUMB_BYTES;
     uint32_t center_x = s_source_w > SCREEN_W ? (s_source_w - SCREEN_W) / 2u : 0u;
-    uint32_t center_y = s_source_h > SCREEN_H ? (s_source_h - SCREEN_H) / 2u : 0u;
     for (uint32_t y = 0; y < THUMB_H; ++y) {
-        uint32_t sy = center_y + y * SCREEN_H / THUMB_H;
+        const uint8_t *row = canvas_row(y * SCREEN_H / THUMB_H);
         for (uint32_t x = 0; x < THUMB_W; ++x) {
-            uint32_t sx = center_x + x * SCREEN_W / THUMB_W;
-            const uint8_t *p = s_source_pixels + (sy * SOURCE_CANVAS_W + sx) * 4u;
+            const uint8_t *p = row + (center_x + x * SCREEN_W / THUMB_W) * 3u;
             uint16_t r = (uint16_t)(p[2] >> 3);
             uint16_t g = (uint16_t)(p[1] >> 2);
             uint16_t b = (uint16_t)(p[0] >> 3);
-            ((uint16_t *)s_thumb_pixels[index])[y * THUMB_W + x] =
+            ((uint16_t *)pixels)[y * THUMB_W + x] =
                 (uint16_t)((r << 11) | (g << 5) | b);
         }
     }
-    lv_image_dsc_t *d = &s_thumb_dsc[index];
-    memset(d, 0, sizeof(*d));
-    d->header.magic = LV_IMAGE_HEADER_MAGIC;
-    d->header.cf = LV_COLOR_FORMAT_RGB565;
-    d->header.w = THUMB_W;
-    d->header.h = THUMB_H;
-    d->header.stride = THUMB_W * 2u;
-    d->data_size = THUMB_BYTES;
-    d->data = s_thumb_pixels[index];
     s_thumb_ready[index] = true;
 }
 
-static void crop_source_for_apply(void)
+/* Part of a row of the wallpaper as it is zoomed and moved, for the display and for the applied copy */
+static void preview_row(uint32_t y, uint32_t x, uint32_t count, uint32_t *out)
 {
-    if (s_zoom == 256u && s_pan_x == 0 && s_pan_y == 0 &&
-        s_source_w == SCREEN_W && s_source_h == SCREEN_H) {
-        for (uint32_t y = 0; y < SCREEN_H; ++y)
-            memcpy(s_pixels + y * SCREEN_W * 4u,
-                   s_source_pixels + y * SOURCE_CANVAS_W * 4u,
-                   SCREEN_W * 4u);
-        return;
-    }
     uint64_t crop_w = ((uint64_t)SCREEN_W << 16) * 256u / s_zoom;
     uint64_t crop_h = ((uint64_t)SCREEN_H << 16) * 256u / s_zoom;
     int64_t center_x = ((int64_t)s_source_w << 15) -
                        (((int64_t)s_pan_x << 16) * 256 / s_zoom);
     int64_t center_y = ((int64_t)s_source_h << 15) -
                        (((int64_t)s_pan_y << 16) * 256 / s_zoom);
-    int64_t left = center_x - (int64_t)(crop_w / 2u);
-    int64_t top = center_y - (int64_t)(crop_h / 2u);
-
     uint64_t step_x = crop_w / SCREEN_W;
     uint64_t step_y = crop_h / SCREEN_H;
-    int64_t row_fp = top + (int64_t)(step_y / 2u);
-    for (uint32_t y = 0; y < SCREEN_H; ++y, row_fp += (int64_t)step_y) {
-        int64_t sy = row_fp >> 16;
-        int y_valid = sy >= 0 && sy < (int64_t)s_source_h;
-        int64_t col_fp = left + (int64_t)(step_x / 2u);
-        for (uint32_t x = 0; x < SCREEN_W; ++x) {
-            int64_t sx = col_fp >> 16;
-            uint8_t *dst = s_pixels + (y * SCREEN_W + x) * 4u;
-            if (y_valid && sx >= 0 && sx < (int64_t)s_source_w) {
-                const uint8_t *src = s_source_pixels + ((uint32_t)sy * SOURCE_CANVAS_W +
-                                                        (uint32_t)sx) * 4u;
-                dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = 0xffu;
-            } else {
-                dst[0] = dst[1] = dst[2] = 0;
-                dst[3] = 0xffu;
-            }
-            col_fp += (int64_t)step_x;
+    int64_t at = center_x - (int64_t)(crop_w / 2u) + (int64_t)(step_x / 2u + step_x * x);
+    int64_t sy = (center_y - (int64_t)(crop_h / 2u) +
+                  (int64_t)(step_y / 2u + step_y * y)) >> 16;
+    const uint8_t *row = s_canvas && sy >= 0 && sy < (int64_t)s_source_h ?
+        canvas_row((uint32_t)sy) : NULL;
+    for (uint32_t i = 0; i < count; ++i, at += (int64_t)step_x) {
+        int64_t sx = at >> 16;
+        out[i] = 0xff000000u;
+        if (row && sx >= 0 && sx < (int64_t)s_source_w) {
+            const uint8_t *p = row + (uint32_t)sx * 3u;
+            out[i] |= ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | p[0];
         }
     }
+}
+
+static void on_draw_preview(lv_event_t *event)
+{
+    themer_draw_rows(event, preview_row);
 }
 
 static uint32_t quantize_dithered(uint32_t value, uint32_t levels, uint32_t threshold)
@@ -1047,21 +947,20 @@ static bool build_bmh(uint8_t *bmh, uint32_t image_id)
     static const uint8_t bayer4x4[16] = {
         0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5
     };
-    for (uint32_t i = 0; i < PIXEL_COUNT; ++i) {
-        uint32_t r = s_pixels[i * 4u + 2u];
-        uint32_t g = s_pixels[i * 4u + 1u];
-        uint32_t b = s_pixels[i * 4u + 0u];
-        uint32_t x = i % SCREEN_W;
-        uint32_t y = i / SCREEN_W;
+    for (uint32_t y = 0; y < SCREEN_H; ++y) {
+        uint32_t row[SCREEN_W];
+        preview_row(y, 0, SCREEN_W, row);
         /* Reuse the preceding row's dither phase at the very bottom. The
          * Bayer matrix's next phase can turn a smooth gradient into a thin
          * high contrast color seam on the persisted wallpaper's last row */
         uint32_t dither_y = y == SCREEN_H - 1u ? y - 1u : y;
-        uint32_t threshold = bayer4x4[(dither_y & 3u) * 4u + (x & 3u)];
-        uint32_t r5 = quantize_dithered(r, 5u, threshold);
-        uint32_t g6 = quantize_dithered(g, 6u, threshold);
-        uint32_t b5 = quantize_dithered(b, 5u, threshold);
-        indices[i] = (uint8_t)((r5 * 7u + g6) * 6u + b5);
+        for (uint32_t x = 0; x < SCREEN_W; ++x) {
+            uint32_t threshold = bayer4x4[(dither_y & 3u) * 4u + (x & 3u)];
+            uint32_t r5 = quantize_dithered((row[x] >> 16) & 0xffu, 5u, threshold);
+            uint32_t g6 = quantize_dithered((row[x] >> 8) & 0xffu, 6u, threshold);
+            uint32_t b5 = quantize_dithered(row[x] & 0xffu, 5u, threshold);
+            *indices++ = (uint8_t)((r5 * 7u + g6) * 6u + b5);
+        }
     }
     return true;
 }
@@ -1286,7 +1185,6 @@ static bool apply_selected_wallpaper(void)
         set_message("The wallpaper buffer could not be allocated");
         return false;
     }
-    crop_source_for_apply();
     if (!build_bmh(buffer, s_wallpaper_targets[0].id)) {
         set_message("The wallpaper could not be prepared");
         hb_os_free(buffer);
@@ -1414,20 +1312,18 @@ static void show_home(void);
 static void show_wallpaper_list(void);
 static void show_wallpaper_preview(void);
 static void show_color_picker(void);
-static void crop_source_for_apply(void);
 static void save_current_folder(void);
 
 static void on_home_icons(lv_event_t *event)
 {
-    (void)event;
-    if (!s_render_buffers_ready) return;
-    themer_icons_open(s_root_screen, show_home);
+    if (themer_icons_open(s_root_screen, show_home)) return;
+    lv_obj_t *label = lv_obj_get_child(lv_event_get_current_target_obj(event), 1);
+    lv_label_set_text(label, "Not enough memory");
 }
 
 static void on_home_wallpapers(lv_event_t *event)
 {
     (void)event;
-    if (!s_render_buffers_ready) return;
     /* Every visit starts at Wallpapers root, remember folders for navigation
      * within one visit only, so a prior folder cannot hijack this entry point */
     s_folder_path[0] = '\0';
@@ -1546,10 +1442,8 @@ static void set_preview_transform(void)
     if (!s_image) return;
     if (s_rendered_zoom == s_zoom && s_rendered_pan_x == s_pan_x &&
         s_rendered_pan_y == s_pan_y) return;
-    /* Keep the display image at native size. LVGL's software image scaling
-     * expands a fullscreen buffer and stalls the Nano; crop into the existing
-     * 240x432 buffer instead, then let the normal unscaled blit draw it */
-    crop_source_for_apply();
+    /* LVGL's software image scaling expands a fullscreen buffer and stalls the
+     * Nano; preview_row picks the pixels while the image is drawn instead */
     lv_obj_invalidate(s_image);
     s_rendered_zoom = s_zoom;
     s_rendered_pan_x = s_pan_x;
@@ -1720,6 +1614,11 @@ static void show_home(void)
 {
     lv_obj_clean(s_root_screen);
     s_message = NULL;
+    canvas_close();
+    themer_block_free();
+    s_thumb_pixels = NULL;
+    s_thumb_bytes = 0;
+    memset(s_thumb_ready, 0, sizeof(s_thumb_ready));
     lv_obj_set_style_bg_color(s_root_screen, c(0xF2F2F7), 0);
     lv_obj_set_style_bg_opa(s_root_screen, LV_OPA_COVER, 0);
     make_header(s_root_screen, "Themer", false, NULL);
@@ -1729,7 +1628,6 @@ static void show_home(void)
     lv_obj_align(button, LV_ALIGN_CENTER, 0, -116);
     style_button(button, false);
     lv_obj_add_event_cb(button, on_home_wallpapers, LV_EVENT_CLICKED, NULL);
-    if (!s_render_buffers_ready) lv_obj_add_state(button, LV_STATE_DISABLED);
     lv_obj_t *icon = make_text(button, LV_SYMBOL_IMAGE, 0x007AFF, &lv_font_montserrat_20);
     lv_obj_set_size(icon, 24, 24);
     lv_obj_set_style_text_align(icon, LV_TEXT_ALIGN_CENTER, 0);
@@ -1761,7 +1659,6 @@ static void show_home(void)
     lv_obj_align(icons_button, LV_ALIGN_CENTER, 0, -20);
     style_button(icons_button, false);
     lv_obj_add_event_cb(icons_button, on_home_icons, LV_EVENT_CLICKED, NULL);
-    if (!s_render_buffers_ready) lv_obj_add_state(icons_button, LV_STATE_DISABLED);
     lv_obj_t *icons_icon = make_text(icons_button, LV_SYMBOL_LIST, 0x007AFF,
                                      &lv_font_montserrat_20);
     lv_obj_set_size(icons_icon, 24, 24);
@@ -1865,13 +1762,19 @@ static void show_wallpaper_list(void)
     s_in_preview = false;
     s_gesture_label = NULL;
     /* Decode each supported source once, so every thumbnail is ready as soon
-     * as the Wallpapers list appears. These compact previews are then cached
-     * for the rest of the app session */
-    for (int i = 0; i < s_count; ++i) {
+     * as the Wallpapers list appears. They are kept until the folder changes */
+    canvas_close();
+    if (!s_thumb_bytes && s_count) {
+        s_thumb_pixels = themer_block_resize((uint32_t)s_count * THUMB_BYTES, 0);
+        if (s_thumb_pixels) s_thumb_bytes = (uint32_t)s_count * THUMB_BYTES;
+    }
+    for (int i = 0; s_thumb_pixels && i < s_count; ++i) {
         if (s_thumb_ready[i] || !is_supported_name(s_names[i])) continue;
         char path[WALLPAPER_PATH_CAPACITY];
         make_wallpaper_path(i, path);
-        if (load_image_pixels(path) == IMAGE_LOAD_OK) make_thumbnail(i);
+        if (load_image(path, true) != IMAGE_LOAD_OK) continue;
+        make_thumbnail(i);
+        canvas_close();
     }
     lv_obj_set_style_bg_color(s_root_screen, c(0xF2F2F7), 0);
     lv_obj_set_style_bg_opa(s_root_screen, LV_OPA_COVER, 0);
@@ -1939,8 +1842,17 @@ static void show_wallpaper_list(void)
             lv_obj_set_style_text_align(folder_icon, LV_TEXT_ALIGN_CENTER, 0);
             lv_obj_align(folder_icon, LV_ALIGN_LEFT_MID, 9, 0);
         } else if (s_thumb_ready[i]) {
+            lv_image_dsc_t *d = &s_thumb_dsc[i];
+            memset(d, 0, sizeof(*d));
+            d->header.magic = LV_IMAGE_HEADER_MAGIC;
+            d->header.cf = LV_COLOR_FORMAT_RGB565;
+            d->header.w = THUMB_W;
+            d->header.h = THUMB_H;
+            d->header.stride = THUMB_W * 2u;
+            d->data_size = THUMB_BYTES;
+            d->data = s_thumb_pixels + (uint32_t)i * THUMB_BYTES;
             lv_obj_t *thumb = lv_image_create(row);
-            lv_image_set_src(thumb, &s_thumb_dsc[i]);
+            lv_image_set_src(thumb, d);
             lv_obj_set_size(thumb, THUMB_W, THUMB_H);
             lv_obj_align(thumb, LV_ALIGN_LEFT_MID, 9, 0);
         } else {
@@ -1987,7 +1899,7 @@ static void show_wallpaper_preview(void)
     char path[WALLPAPER_PATH_CAPACITY];
     make_wallpaper_path(s_selected, path);
     enum image_load_result result = is_supported_name(s_names[s_selected]) ?
-        load_image_pixels(path) : IMAGE_LOAD_UNSUPPORTED;
+        load_image(path, false) : IMAGE_LOAD_UNSUPPORTED;
 
     s_image = lv_image_create(s_root_screen);
     lv_obj_set_size(s_image, SCREEN_W, SCREEN_H);
@@ -2007,17 +1919,9 @@ static void show_wallpaper_preview(void)
     lv_obj_align(s_gesture_label, LV_ALIGN_TOP_MID, 0, 6);
 
     if (result == IMAGE_LOAD_OK) {
-        make_thumbnail(s_selected);
-        memset(&s_image_dsc, 0, sizeof(s_image_dsc));
-        s_image_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
-        s_image_dsc.header.cf = LV_COLOR_FORMAT_XRGB8888;
-        s_image_dsc.header.w = SCREEN_W;
-        s_image_dsc.header.h = SCREEN_H;
-        s_image_dsc.header.stride = SCREEN_W * 4u;
-        s_image_dsc.data_size = PREVIEW_BYTES;
-        crop_source_for_apply();
-        s_image_dsc.data = s_pixels;
-        lv_image_set_src(s_image, &s_image_dsc);
+        if (!s_thumb_ready[s_selected]) make_thumbnail(s_selected);
+        lv_obj_set_style_bg_opa(s_image, LV_OPA_TRANSP, 0);
+        lv_obj_add_event_cb(s_image, on_draw_preview, LV_EVENT_DRAW_MAIN, NULL);
         s_preview_ready = true;
     } else {
         lv_obj_t *error = make_text(s_root_screen,
@@ -2084,7 +1988,6 @@ HB_APP_ENTRY(payload_entry)
     hb_trace_init();
     themer_v4_ensure_resident();
     hb_lv_set_frame_cb(on_preview_frame);
-    s_render_buffers_ready = true;
     migrate_settings_files();
     (void)ensure_default_device_color();
     (void)select_wallpaper_targets();

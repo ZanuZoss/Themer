@@ -12,7 +12,7 @@ Suggested credit: **Based on Themer by [@ZanuZoss](https://zanuzoss.website/).**
 
 ## Other contributors
 
-- **[@devaudrey](https://github.com/devaudrey)** - Home Screen arrangement and cleanup of deleted apps (version 5.1).
+- **[@devaudrey](https://github.com/devaudrey)** - Home Screen arrangement and cleanup of deleted apps, lower memory use (version 5.1).
 
 ## Third-party material
 

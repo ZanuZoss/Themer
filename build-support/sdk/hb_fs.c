@@ -230,6 +230,27 @@ uint32_t hb_fs_read_chunked(const char *path, void *buf, uint32_t max_size)
     return total;
 }
 
+/* Read a file in order through a small buffer, for data that is used up as it
+ * arrives. `piece` returns false to stop; it must not read or write files (one
+ * file object). Returns false if the file could not be opened or a read failed. */
+bool hb_fs_read_pieces(const char *path, void *buf, uint32_t size,
+                       bool (*piece)(const uint8_t *data, uint32_t size, void *context),
+                       void *context)
+{
+    uint8_t *obj = s_oneshot_obj;
+    fobj_t f;
+    bool ok = true;
+    if (!fobj_begin(&f, obj, fs_scratch_cache(), path, false, FS_MAIN_VOLUME)) return false;
+    for (;;) {
+        uint64_t got64 = 0;   /* 64-bit slot: see hb_fs_size */
+        if (FOBJ_READ(obj, size, buf, (uint32_t *)&got64) != 0) { ok = false; break; }
+        uint32_t got = (uint32_t)got64;
+        if (!got || !piece((const uint8_t *)buf, got, context) || got < size) break;
+    }
+    FOBJ_CLOSE(obj);
+    return ok;
+}
+
 /* ----- directory iteration -----
  *
  * Directory iteration and path helper entry points.

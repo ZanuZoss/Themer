@@ -6,40 +6,22 @@
 #include "hb_silver_res.h"
 #include "hb_sysfx.h"
 #include "lvgl/lvgl.h"
-#undef LV_USE_LODEPNG
-#define LV_USE_LODEPNG 1
-#define LODEPNG_NO_COMPILE_ALLOCATORS
-#include "../build-support/lvgl/src/libs/lodepng/lodepng.h"
-#include "themer_assets.h"
+#include "themer_memory.h"
+#include "themer_png.h"
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-extern void lodepng_free(void *ptr);
 extern const lv_font_t lv_font_montserrat_12;
-
-typedef struct {
-    unsigned color_type, bitdepth, palette_count, key_defined;
-    unsigned key_r, key_g, key_b;
-    unsigned char palette[1024];
-} themer_png_mode_t;
-extern unsigned themer_lodepng_decode_raw(const unsigned char *input,
-                                           size_t input_size,
-                                           unsigned char **pixels,
-                                           unsigned *width,
-                                           unsigned *height,
-                                           themer_png_mode_t *mode);
-extern void themer_lodepng_raw_pixel(const unsigned char *pixels, size_t index,
-                                     const themer_png_mode_t *mode,
-                                     unsigned char rgba[4]);
 
 #define ICON_DIR          "/Data/Themer/Icons"
 #define ICON_STATE_DIR    "/Data/Themer/Settings/Icons"
 #define HOME_STATE_FILE   "/iPod_Control/Device/IconState.plist"
 #define APP_DIR           "/Apps"
 #define THEMER_ICON_FILE  "/Apps/Themer.nanoapp/icon.bin"
+#define PREVIEW_DIR       "/Apps/Themer.nanoapp/Previews"
 #define BMC_THIS          0x089a78d0u
 #define BMC_ENTRY_WORDS   6u
 #define BMC_PINNED_REF    0x00010000u
@@ -58,6 +40,8 @@ extern void themer_lodepng_raw_pixel(const unsigned char *pixels, size_t index,
 #define SCREEN_H          432u
 #define WALLPAPER_FILE    "/Data/Themer/applied.bmh"
 #define BMH_WP_BYTES      (32u + 4u + 252u * 4u + 240u * 432u)
+#define SMALL_WP_W        60u
+#define SMALL_WP_H        108u
 #define WP_COLOR_BASE_ID   0x0dad02a7u
 #define WP_STRIPES_BASE_ID 0x0dad02c1u
 #define WP_DOTS_BASE_ID    0x0dad02dbu
@@ -75,24 +59,27 @@ typedef struct {
     char stage_path[ICON_PATH_SIZE];
 } icon_item_t;
 
-static icon_item_t s_items[ICON_COUNT_MAX];
-static icon_item_t s_candidates[ICON_COUNT_MAX];
+/* Everything the icon screens show, in the screen's block (themer_memory.h). NULL while they are closed */
+typedef struct {
+    icon_item_t items[ICON_COUNT_MAX];
+    char picker_names[PICKER_ITEMS_MAX][PICKER_NAME_SIZE];
+    bool picker_is_folder[PICKER_ITEMS_MAX];
+    uint16_t thumb[ICON_PAGE_SIZE][ICON_THUMB_SIZE * ICON_THUMB_SIZE];
+    enum { WALLPAPER_NONE, WALLPAPER_BMH, WALLPAPER_SMALL } wallpaper_kind;
+    union {
+        uint8_t bmh[BMH_WP_BYTES];                      /* the applied wallpaper's file */
+        uint8_t small[SMALL_WP_W * SMALL_WP_H * 4u];    /* a stock one at quarter size */
+    } wallpaper;
+} icon_space_t;
+static icon_space_t *s_space;
+#define s_items            (s_space->items)
+#define s_picker_names     (s_space->picker_names)
+#define s_picker_is_folder (s_space->picker_is_folder)
+#define s_thumb            (s_space->thumb)
 static int s_item_count;
 static int s_page;
 static int s_transition_direction;
-static uint16_t s_thumb[ICON_PAGE_SIZE][ICON_THUMB_SIZE * ICON_THUMB_SIZE]
-    __attribute__((aligned(4)));
 static lv_image_dsc_t s_thumb_dsc[ICON_PAGE_SIZE];
-/* The wallpaper screen and icon screen are mutually exclusive. Reuse the
- * wallpaper renderer's large buffers to keep the launch image within the
- * nano's available app heap */
-extern uint8_t s_pixels[];
-extern uint8_t s_source_pixels[];
-#define s_background s_pixels
-#define s_bmh_scratch s_source_pixels
-static lv_image_dsc_t s_background_dsc;
-static uint8_t s_small_wallpaper[ICON_THUMB_SIZE * ICON_THUMB_SIZE * 4u]
-    __attribute__((aligned(4)));
 static lv_obj_t *s_screen;
 static lv_obj_t *s_gesture_screen;
 static lv_obj_t *s_message;
@@ -101,8 +88,6 @@ static void (*s_return_home)(void);
 static bool s_batch_picker;
 static int s_picker_item;
 static char s_picker_folder[128];
-static char s_picker_names[PICKER_ITEMS_MAX][PICKER_NAME_SIZE];
-static bool s_picker_is_folder[PICKER_ITEMS_MAX];
 static int s_picker_count;
 static lv_image_dsc_t s_picker_thumb_dsc[PICKER_THUMB_SLOTS];
 static int s_picker_thumb_first = -1;
@@ -211,20 +196,6 @@ static volatile uint32_t *cache_entry(uint32_t id)
     if (!table || table < 0x08000000u || table >= 0x0c000000u ||
         id < first || id - first >= count || count > 100000u) return 0;
     return (volatile uint32_t *)(uintptr_t)table + (id - first) * BMC_ENTRY_WORDS;
-}
-
-static const themer_icon_asset_t *native_icon(uint32_t id)
-{
-    for (uint32_t i = 0; i < themer_native_icon_count; ++i)
-        if (themer_native_icons[i].id == id) return &themer_native_icons[i];
-    return 0;
-}
-
-static const themer_png_asset_t *wallpaper_png(uint32_t id)
-{
-    for (uint32_t i = 0; i < themer_default_wallpaper_count; ++i)
-        if (themer_default_wallpapers[i].id == id) return &themer_default_wallpapers[i];
-    return 0;
 }
 
 static void state_path(const icon_item_t *item, char path[ICON_PATH_SIZE])
@@ -346,114 +317,131 @@ static int home_ids(char ids[ICON_COUNT_MAX][32])
     return count;
 }
 
+/* Lists too large for the UI task's stack */
+typedef struct {
+    char home[ICON_COUNT_MAX][32];
+    char folders[ICON_COUNT_MAX][64];
+    struct {
+        char name[64], sbid[24];
+        uint32_t id;
+        int folder;
+    } app[ICON_COUNT_MAX];
+} scan_t;
+
 static void scan_apps(void)
 {
     s_item_count = 0;
-    memset(s_candidates, 0, sizeof(s_candidates));
-    char home[ICON_COUNT_MAX][32];
-    int home_count = home_ids(home);
-    if (!home_count) return;
+    scan_t *scan = hb_os_alloc(sizeof(*scan));
+    if (!scan) return;
+    memset(scan, 0, sizeof(*scan));
+    int home_count = home_ids(scan->home);
 
-    char folders[ICON_COUNT_MAX][64];
     int folder_count = 0;
     hb_dir_t dir;
     bool is_dir = false;
     char name[96];
-    if (hb_fs_dir_open(&dir, APP_DIR, false)) {
+    if (home_count && hb_fs_dir_open(&dir, APP_DIR, false)) {
         while (folder_count < ICON_COUNT_MAX &&
                hb_fs_dir_next(&dir, name, sizeof(name), &is_dir)) {
             size_t n = strlen(name);
             if (!is_dir || n < 9u || n >= 64u || name[0] == '.' ||
                 !name_equal(name + n - 8u, ".nanoapp")) continue;
-            lv_strlcpy(folders[folder_count++], name, sizeof(folders[0]));
+            lv_strlcpy(scan->folders[folder_count++], name, sizeof(scan->folders[0]));
         }
         hb_fs_dir_close(&dir);
     }
-    sort_folders(folders, folder_count);
+    sort_folders(scan->folders, folder_count);
 
     volatile uint32_t *head = (volatile uint32_t *)BMC_THIS;
     uint32_t cache_first = head[0], cache_count = head[1];
     /* The resident reserves 64 lazy icon entries before registering apps */
     uint32_t icon_first = cache_count >= 64u ? cache_first + cache_count - 64u : 0u;
-    int candidate_count = 0, app_index = 0;
-    for (int i = 0; i < folder_count && candidate_count < ICON_COUNT_MAX; ++i) {
-        icon_item_t candidate;
-        memset(&candidate, 0, sizeof(candidate));
-        if (!parse_manifest(folders[i], candidate.name, sizeof(candidate.name),
-                            candidate.sbid, sizeof(candidate.sbid))) continue;
-        size_t folder_len = strlen(folders[i]);
-        if (folder_len <= 8u || folder_len - 8u >= sizeof(candidate.name)) continue;
-        memcpy(candidate.name, folders[i], folder_len - 8u);
-        candidate.name[folder_len - 8u] = '\0';
+    int app_count = 0, app_index = 0;
+    for (int i = 0; i < folder_count; ++i) {
+        const char *folder = scan->folders[i];
+        if (!parse_manifest(folder, scan->app[app_count].name, sizeof(scan->app[0].name),
+                            scan->app[app_count].sbid, sizeof(scan->app[0].sbid))) continue;
+        size_t name_len = strlen(folder) - 8u;
+        memcpy(scan->app[app_count].name, folder, name_len);
+        scan->app[app_count].name[name_len] = '\0';
         uint32_t id = icon_first ? icon_first + (uint32_t)app_index : 0u;
         ++app_index;
         if (!id || !cache_entry(id)) continue;
-        lv_strlcpy(candidate.folder, folders[i], sizeof(candidate.folder));
-        candidate.id = id;
-        candidate.native = false;
-        s_candidates[candidate_count++] = candidate;
+        scan->app[app_count].id = id;
+        scan->app[app_count++].folder = i;
     }
 
-    for (int h = 0; h < home_count && s_item_count < ICON_COUNT_MAX; ++h) {
-        bool added = false;
+    for (int h = 0; h < home_count; ++h) {
+        const char *sbid = scan->home[h];
+        icon_item_t *item = &s_items[s_item_count];
+        memset(item, 0, sizeof(*item));
         for (uint32_t n = 0; n < sizeof(s_native_order) / sizeof(s_native_order[0]); ++n) {
-            if (strcmp(home[h], s_native_order[n].sbid) != 0 ||
+            if (strcmp(sbid, s_native_order[n].sbid) != 0 ||
                 !stock_icon_available(s_native_order[n].id)) continue;
-            icon_item_t *item = &s_items[s_item_count++];
-            memset(item, 0, sizeof(*item));
             item->id = s_native_order[n].id; item->native = true;
-            lv_strlcpy(item->sbid, s_native_order[n].sbid, sizeof(item->sbid));
             lv_strlcpy(item->name, s_native_order[n].name, sizeof(item->name));
-            added = true; break;
+            break;
         }
-        if (added) continue;
-        for (int c = 0; c < candidate_count; ++c) {
-            if (strcmp(home[h], s_candidates[c].sbid) != 0) continue;
-            s_items[s_item_count++] = s_candidates[c]; break;
+        for (int a = 0; !item->native && a < app_count; ++a) {
+            if (strcmp(sbid, scan->app[a].sbid) != 0) continue;
+            item->id = scan->app[a].id;
+            lv_strlcpy(item->name, scan->app[a].name, sizeof(item->name));
+            lv_strlcpy(item->folder, scan->folders[scan->app[a].folder], sizeof(item->folder));
+            break;
+        }
+        if (!item->id) continue;
+        lv_strlcpy(item->sbid, sbid, sizeof(item->sbid));
+        ++s_item_count;
+    }
+    hb_os_free(scan);
+}
+
+/* A picture fitted into width x height without changing its shape; the rest stays transparent */
+typedef struct {
+    uint8_t *rgba;
+    uint32_t w, h, width, fit_w, fit_h, left, top;
+} fit_t;
+
+static void fit_row(const unsigned char *row, unsigned row_index, unsigned width,
+                    unsigned x_start, unsigned y_start, unsigned x_step, unsigned y_step,
+                    const themer_png_mode_t *mode, void *context)
+{
+    const fit_t *fit = (const fit_t *)context;
+    (void)row_index; (void)width; (void)y_step;
+    uint32_t y = (y_start * fit->fit_h + fit->h - 1u) / fit->h;
+    for (; y < fit->fit_h && y * fit->h / fit->fit_h == y_start; ++y) {
+        uint8_t *line = fit->rgba + ((y + fit->top) * fit->width + fit->left) * 4u;
+        for (uint32_t x = 0; x < fit->fit_w; ++x) {
+            uint32_t sx = x * fit->w / fit->fit_w;
+            if (sx < x_start || (sx - x_start) % x_step) continue;
+            uint8_t pixel[4];
+            themer_lodepng_raw_pixel(row, (sx - x_start) / x_step, mode, pixel);
+            uint8_t *d = line + x * 4u;
+            d[0] = pixel[2]; d[1] = pixel[1]; d[2] = pixel[0]; d[3] = pixel[3];
         }
     }
 }
 
-static bool decode_png(const uint8_t *png, uint32_t size, uint8_t *rgba,
-                       uint32_t width_out, uint32_t height_out)
+static bool decode_png(uint8_t *png, uint32_t size, uint8_t *rgba,
+                       uint32_t width, uint32_t height)
 {
-    if (!png || size < 33u || memcmp(png, "\x89PNG\r\n\x1a\n", 8u) != 0) return false;
-    uint32_t w = ((uint32_t)png[16] << 24) | ((uint32_t)png[17] << 16) |
-                 ((uint32_t)png[18] << 8) | png[19];
-    uint32_t h = ((uint32_t)png[20] << 24) | ((uint32_t)png[21] << 16) |
-                 ((uint32_t)png[22] << 8) | png[23];
-    if (!w || !h || w > 2048u || h > 2048u || (uint64_t)w * h > 1048576u) return false;
-    unsigned out_w = 0, out_h = 0;
-    unsigned char *decoded = 0;
+    if (memcmp(png, "\x89PNG\r\n\x1a\n", 8u) != 0) return false;
+    fit_t fit = {.rgba = rgba, .width = width, .fit_w = width, .fit_h = height};
+    fit.w = ((uint32_t)png[16] << 24) | ((uint32_t)png[17] << 16) |
+            ((uint32_t)png[18] << 8) | png[19];
+    fit.h = ((uint32_t)png[20] << 24) | ((uint32_t)png[21] << 16) |
+            ((uint32_t)png[22] << 8) | png[23];
+    if (!fit.w || !fit.h || fit.w > 8192u || fit.h > 8192u) return false;
+    if (fit.w * height > fit.h * width) fit.fit_h = fit.h * width / fit.w;
+    else fit.fit_w = fit.w * height / fit.h;
+    if (!fit.fit_w) fit.fit_w = 1u;
+    if (!fit.fit_h) fit.fit_h = 1u;
+    fit.left = (width - fit.fit_w) / 2u;
+    fit.top = (height - fit.fit_h) / 2u;
+    memset(rgba, 0, width * height * 4u);
+    (void)themer_png_join_idat(png, &size);
     themer_png_mode_t mode;
-    unsigned error = themer_lodepng_decode_raw(png, size, &decoded, &out_w,
-                                                &out_h, &mode);
-    if (error || !decoded || out_w != w || out_h != h) {
-        if (decoded) lodepng_free(decoded);
-        return false;
-    }
-    memset(rgba, 0, width_out * height_out * 4u);
-    uint32_t fit_w = width_out, fit_h = height_out;
-    if ((uint64_t)w * height_out > (uint64_t)h * width_out)
-        fit_h = (uint32_t)((uint64_t)h * width_out / w);
-    else
-        fit_w = (uint32_t)((uint64_t)w * height_out / h);
-    if (!fit_w) fit_w = 1u;
-    if (!fit_h) fit_h = 1u;
-    uint32_t xoff = (width_out - fit_w) / 2u, yoff = (height_out - fit_h) / 2u;
-    const uint8_t *src = (const uint8_t *)decoded;
-    for (uint32_t y = 0; y < fit_h; ++y) {
-        uint32_t sy = (uint32_t)(((uint64_t)y * h) / fit_h);
-        for (uint32_t x = 0; x < fit_w; ++x) {
-            uint32_t sx = (uint32_t)(((uint64_t)x * w) / fit_w);
-            uint8_t pixel[4];
-            themer_lodepng_raw_pixel(src, (size_t)sy * w + sx, &mode, pixel);
-            uint8_t *d = rgba + ((size_t)(y + yoff) * width_out + x + xoff) * 4u;
-            d[0] = pixel[2]; d[1] = pixel[1]; d[2] = pixel[0]; d[3] = pixel[3];
-        }
-    }
-    lodepng_free(decoded);
-    return true;
+    return themer_lodepng_decode_rows(png, size, &mode, fit_row, &fit) == 0u;
 }
 
 static bool load_png_path(const char *path, uint8_t *rgba,
@@ -477,81 +465,89 @@ static bool load_bmh(const char *path, uint8_t *bmh)
            rd32(bmh + 20u) == 112u && rd32(bmh + 28u) == ICON_BYTES - 32u;
 }
 
-static bool saved_icon_path(const icon_item_t *item, char path[ICON_PATH_SIZE])
+/* These two make the thumbnail's 32-bit pixels at the start of the buffer that holds the source, which is never
+ * behind the pixel being written */
+static void bmh_to_thumb(uint8_t *work)
 {
-    state_path(item, path);
-    return hb_fs_size(path) == ICON_BYTES;
-}
-
-static void raw_bmh_to_thumb(const uint8_t *bmh, uint8_t *out)
-{
-    const uint8_t *src = bmh + 32u;
+    const uint8_t *src = work + 32u;
     for (uint32_t y = 0; y < ICON_THUMB_SIZE; ++y) {
         uint32_t sy = y * 112u / ICON_THUMB_SIZE;
         for (uint32_t x = 0; x < ICON_THUMB_SIZE; ++x) {
             uint32_t sx = x * 112u / ICON_THUMB_SIZE;
-            const uint8_t *p = src + (sy * 112u + sx) * 4u;
-            uint8_t *d = out + (y * ICON_THUMB_SIZE + x) * 4u;
-            d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; d[3] = p[3];
+            memcpy(work + (y * ICON_THUMB_SIZE + x) * 4u, src + (sy * 112u + sx) * 4u, 4u);
         }
     }
 }
 
-static bool item_default_thumb(int index, uint8_t *out)
+static bool native_thumb(uint32_t id, uint8_t *work)
 {
-    icon_item_t *item = &s_items[index];
-    if (item->native) {
-        const themer_icon_asset_t *icon = native_icon(item->id);
-        if (!icon || icon->size != ICON_THUMB_SIZE * ICON_THUMB_SIZE * 3u) return false;
-        for (uint32_t i = 0; i < ICON_THUMB_SIZE * ICON_THUMB_SIZE; ++i) {
-            const uint8_t *src = icon->rgb565a + i * 3u;
-            uint16_t rgb = rd16(src);
-            uint8_t *dst = out + i * 4u;
-            dst[0] = (uint8_t)(((rgb & 31u) * 255u + 15u) / 31u);
-            dst[1] = (uint8_t)((((rgb >> 5u) & 63u) * 255u + 31u) / 63u);
-            dst[2] = (uint8_t)((((rgb >> 11u) & 31u) * 255u + 15u) / 31u);
-            dst[3] = src[2];
-        }
-        return true;
+    const uint32_t pixels = ICON_THUMB_SIZE * ICON_THUMB_SIZE;
+    uint8_t *src = work + pixels;           /* RGB565 and alpha, at the end of the 32-bit pixels */
+    char path[64];
+    lv_snprintf(path, sizeof(path), PREVIEW_DIR "/icon-%08x.565a", (unsigned)id);
+    if (hb_fs_read(path, src, pixels * 3u) != pixels * 3u) return false;
+    for (uint32_t i = 0; i < pixels; ++i, src += 3) {
+        uint16_t rgb = rd16(src);
+        uint8_t alpha = src[2], *dst = work + i * 4u;
+        dst[0] = (uint8_t)(((rgb & 31u) * 255u + 15u) / 31u);
+        dst[1] = (uint8_t)((((rgb >> 5u) & 63u) * 255u + 31u) / 63u);
+        dst[2] = (uint8_t)((((rgb >> 11u) & 31u) * 255u + 15u) / 31u);
+        dst[3] = alpha;
     }
-    char path[160];
-    lv_snprintf(path, sizeof(path), APP_DIR "/%s/icon.bin", item->folder);
-    if (!load_bmh(path, s_bmh_scratch)) return false;
-    raw_bmh_to_thumb(s_bmh_scratch, out);
     return true;
 }
 
-static bool item_thumb(int index, uint8_t *out)
+/* work holds ICON_BYTES; the pixels are left at its start */
+static bool item_thumb(int index, uint8_t *work)
 {
     icon_item_t *item = &s_items[index];
-    if (item->stage == 2u) return item_default_thumb(index, out);
-    if (item->stage == 1u) return load_png_path(item->stage_path, out,
-                                               ICON_THUMB_SIZE, ICON_THUMB_SIZE);
     char path[ICON_PATH_SIZE];
-    if (saved_icon_path(item, path)) {
-        if (load_bmh(path, s_bmh_scratch)) { raw_bmh_to_thumb(s_bmh_scratch, out); return true; }
+    if (item->stage == 1u) return load_png_path(item->stage_path, work,
+                                               ICON_THUMB_SIZE, ICON_THUMB_SIZE);
+    if (item->stage == 0u) {
+        state_path(item, path);
+        if (load_bmh(path, work)) { bmh_to_thumb(work); return true; }
     }
-    return item_default_thumb(index, out);
+    if (item->native) return native_thumb(item->id, work);
+    lv_snprintf(path, sizeof(path), APP_DIR "/%s/icon.bin", item->folder);
+    if (!load_bmh(path, work)) return false;
+    bmh_to_thumb(work);
+    return true;
+}
+
+static void background_row(uint32_t y, uint32_t x, uint32_t count, uint32_t *out)
+{
+    const uint8_t *palette = s_space->wallpaper.bmh + 36u;
+    const uint8_t *pixels = palette + 252u * 4u + y * SCREEN_W;
+    const uint8_t *small = s_space->wallpaper.small + y / 4u * SMALL_WP_W * 4u;
+    for (; count--; ++x) {
+        uint32_t color = 0x555555u;
+        if (s_space->wallpaper_kind == WALLPAPER_BMH) color = rd32(palette + pixels[x] * 4u);
+        else if (s_space->wallpaper_kind == WALLPAPER_SMALL) color = rd32(small + x / 4u * 4u);
+        *out++ = 0xff000000u | color;
+    }
+}
+
+static void on_draw_background(lv_event_t *event)
+{
+    if (s_space) themer_draw_rows(event, background_row);
 }
 
 /* Use the same RGB565 format as Themer's working wallpaper thumbnails. The
  * app icons have transparent corners, so composite them onto the wallpaper
  * before packing to RGB565. This avoids the ARGB image path that rendered as
  * empty circles on the nano */
-static bool render_icon_thumb(int index, int local, uint16_t *out)
+static bool render_icon_thumb(int index, int local, uint16_t *out, uint8_t *work)
 {
-    uint8_t *rgba = s_small_wallpaper;
-    if (!item_thumb(index, rgba)) return false;
-    int tile_x = 2 + (local % 2) * 120;
-    int tile_y = 36 + (local / 2) * 116;
-    int image_x = tile_x + (116 - ICON_THUMB_SIZE) / 2;
-    int image_y = tile_y;
+    if (!work || !item_thumb(index, work)) return false;
+    uint32_t image_x = 2u + (uint32_t)(local % 2) * 120u + (116u - ICON_THUMB_SIZE) / 2u;
+    uint32_t image_y = 36u + (uint32_t)(local / 2) * 116u;
     for (uint32_t y = 0; y < ICON_THUMB_SIZE; ++y) {
+        uint32_t behind[ICON_THUMB_SIZE];
+        background_row(image_y + y, image_x, ICON_THUMB_SIZE, behind);
         for (uint32_t x = 0; x < ICON_THUMB_SIZE; ++x) {
-            const uint8_t *src = rgba + (y * ICON_THUMB_SIZE + x) * 4u;
-            const uint8_t *bg = s_background +
-                ((uint32_t)(image_y + (int)y) * SCREEN_W +
-                 (uint32_t)(image_x + (int)x)) * 4u;
+            const uint8_t *src = work + (y * ICON_THUMB_SIZE + x) * 4u;
+            const uint8_t *bg = (const uint8_t *)&behind[x];
             uint32_t alpha = src[3], inverse = 255u - alpha;
             uint32_t blue = (src[0] * alpha + bg[0] * inverse + 127u) / 255u;
             uint32_t green = (src[1] * alpha + bg[1] * inverse + 127u) / 255u;
@@ -564,87 +560,41 @@ static bool render_icon_thumb(int index, int local, uint16_t *out)
     return true;
 }
 
-static bool bmh_to_background(const uint8_t *bmh)
+/* What Home shows behind the icons: the applied wallpaper or the stock one chosen in Settings */
+static void load_background(void)
 {
-    if (rd16(bmh) != 0x0064u || rd32(bmh + 16u) != 432u ||
-        rd32(bmh + 20u) != 240u || rd32(bmh + 32u) != 252u) return false;
-    const uint8_t *palette = bmh + 36u;
-    const uint8_t *pixels = palette + 252u * 4u;
-    for (uint32_t i = 0; i < SCREEN_W * SCREEN_H; ++i) {
-        uint32_t c = rd32(palette + (uint32_t)pixels[i] * 4u);
-        uint8_t *d = s_background + i * 4u;
-        d[0] = (uint8_t)c; d[1] = (uint8_t)(c >> 8);
-        d[2] = (uint8_t)(c >> 16); d[3] = 0xffu;
-    }
-    return true;
-}
-
-static bool make_background(void)
-{
-    static uint8_t bmh[BMH_WP_BYTES];
-    bool custom = false;
+    uint8_t *bmh = s_space->wallpaper.bmh;
     if (hb_fs_size(WALLPAPER_FILE) == BMH_WP_BYTES &&
-        hb_fs_read_chunked(WALLPAPER_FILE, bmh, BMH_WP_BYTES) == BMH_WP_BYTES)
-        custom = bmh_to_background(bmh);
+        hb_fs_read_chunked(WALLPAPER_FILE, bmh, BMH_WP_BYTES) == BMH_WP_BYTES &&
+        rd16(bmh) == 0x0064u && rd32(bmh + 16u) == SCREEN_H &&
+        rd32(bmh + 20u) == SCREEN_W && rd32(bmh + 32u) == 252u) {
+        s_space->wallpaper_kind = WALLPAPER_BMH;
+        return;
+    }
     uint32_t color = (uint32_t)hb_devcolor_get();
     if (color > 11u) color = 0u;
-    if (!custom) {
-        int choice = -1;
-        char xml[4096];
-        uint32_t n = hb_fs_read("/iPod_Control/Device/iPodSettings.xml", xml,
-                                sizeof(xml) - 1u);
-        if (n < sizeof(xml)) {
-            xml[n] = '\0';
-            char *p = 0;
-            for (uint32_t j = 0; j + 11u <= n; ++j) {
-                static const char tag[] = "<Wallpaper>";
-                if (memcmp(xml + j, tag, sizeof(tag) - 1u) == 0) {
-                    p = xml + j;
-                    break;
-                }
-            }
-            if (p) {
-                p += 11;
-                if (*p >= '0' && *p <= '9') choice = *p - '0';
-            }
-        }
-        uint32_t id;
-        if (choice >= 0 && choice <= 3) {
-            const uint32_t base[] = {WP_COLOR_BASE_ID, WP_STRIPES_BASE_ID,
-                                     WP_DOTS_BASE_ID, WP_RIPPLES_BASE_ID};
-            id = base[choice] + color;
-        } else {
-            id = color == 1u ? WP_2012_GRAY_ID : WP_2012_BLACK_ID;
-        }
-        const themer_png_asset_t *asset = wallpaper_png(id);
-        if (asset && decode_png(asset->png, asset->size, s_small_wallpaper, 60u, 108u)) {
-            for (uint32_t y = 0; y < SCREEN_H; ++y) {
-                uint32_t sy = y / 4u;
-                for (uint32_t x = 0; x < SCREEN_W; ++x) {
-                    uint32_t sx = x / 4u;
-                    const uint8_t *s = s_small_wallpaper + (sy * 60u + sx) * 4u;
-                    uint8_t *d = s_background + (y * SCREEN_W + x) * 4u;
-                    d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 0xffu;
-                }
-            }
-        } else {
-            for (uint32_t i = 0; i < SCREEN_W * SCREEN_H; ++i) {
-                s_background[i * 4u + 0u] = 0x55u;
-                s_background[i * 4u + 1u] = 0x55u;
-                s_background[i * 4u + 2u] = 0x55u;
-                s_background[i * 4u + 3u] = 0xffu;
-            }
-        }
+    int choice = -1;
+    char *xml = (char *)bmh;                /* no wallpaper is in there yet */
+    uint32_t n = hb_fs_read("/iPod_Control/Device/iPodSettings.xml", xml, 4095u);
+    static const char tag[] = "<Wallpaper>";
+    for (uint32_t j = 0; j + sizeof(tag) - 1u < n; ++j) {
+        if (memcmp(xml + j, tag, sizeof(tag) - 1u) != 0) continue;
+        char digit = xml[j + sizeof(tag) - 1u];
+        if (digit >= '0' && digit <= '9') choice = digit - '0';
+        break;
     }
-    memset(&s_background_dsc, 0, sizeof(s_background_dsc));
-    s_background_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
-    s_background_dsc.header.cf = LV_COLOR_FORMAT_XRGB8888;
-    s_background_dsc.header.w = SCREEN_W;
-    s_background_dsc.header.h = SCREEN_H;
-    s_background_dsc.header.stride = SCREEN_W * 4u;
-    s_background_dsc.data_size = SCREEN_W * SCREEN_H * 4u;
-    s_background_dsc.data = s_background;
-    return custom;
+    uint32_t id;
+    if (choice >= 0 && choice <= 3) {
+        const uint32_t base[] = {WP_COLOR_BASE_ID, WP_STRIPES_BASE_ID,
+                                 WP_DOTS_BASE_ID, WP_RIPPLES_BASE_ID};
+        id = base[choice] + color;
+    } else {
+        id = color == 1u ? WP_2012_GRAY_ID : WP_2012_BLACK_ID;
+    }
+    char path[64];
+    lv_snprintf(path, sizeof(path), PREVIEW_DIR "/wallpaper-%08x.png", (unsigned)id);
+    s_space->wallpaper_kind = load_png_path(path, s_space->wallpaper.small, SMALL_WP_W, SMALL_WP_H) ?
+        WALLPAPER_SMALL : WALLPAPER_NONE;
 }
 
 static bool existing_buffer(volatile uint32_t *entry, uint32_t id, uint8_t **out)
@@ -680,15 +630,13 @@ static bool restore_live(int index)
            restore_live_item(&s_items[index]);
 }
 
-static bool build_bmh_from_png(const char *path, uint32_t id,
-                               uint8_t *bmh, uint8_t *pixels)
+static bool build_bmh_from_png(const char *path, uint32_t id, uint8_t *bmh)
 {
-    if (!load_png_path(path, pixels, 112u, 112u)) return false;
+    if (!load_png_path(path, bmh + 32u, 112u, 112u)) return false;
     if (hb_fs_read(THEMER_ICON_FILE, bmh, 32u) != 32u ||
         rd32(bmh + 16u) != 112u || rd32(bmh + 20u) != 112u ||
         rd32(bmh + 28u) != ICON_BYTES - 32u) return false;
     wr32(bmh + 24u, id);
-    memcpy(bmh + 32u, pixels, 112u * 112u * 4u);
     return true;
 }
 
@@ -741,12 +689,7 @@ static bool apply_staged(void)
     for (int i = 0; i < s_item_count; ++i)
         if (s_items[i].stage == 1u) { needs_png = true; break; }
     uint8_t *bmh = needs_png ? hb_os_alloc(ICON_ALLOC_BYTES) : 0;
-    uint8_t *rgba = needs_png ? hb_os_alloc(112u * 112u * 4u) : 0;
-    if (needs_png && (!bmh || !rgba)) {
-        if (bmh) hb_os_free(bmh);
-        if (rgba) hb_os_free(rgba);
-        return false;
-    }
+    if (needs_png && !bmh) return false;
     bool ok = true;
     for (int i = 0; i < s_item_count && ok; ++i) {
         icon_item_t *item = &s_items[i];
@@ -757,7 +700,7 @@ static bool apply_staged(void)
             if (hb_fs_size(saved) && !hb_fs_remove(saved)) { ok = false; break; }
             if (!restore_live(i)) { ok = false; break; }
         } else {
-            if (!build_bmh_from_png(item->stage_path, item->id, bmh, rgba) ||
+            if (!build_bmh_from_png(item->stage_path, item->id, bmh) ||
                 !hb_fs_write(saved, bmh, ICON_BYTES) || !install_live_bmh(i, bmh)) {
                 ok = false; break;
             }
@@ -765,7 +708,6 @@ static bool apply_staged(void)
         item->stage = 0u;
         item->stage_path[0] = '\0';
     }
-    if (rgba) hb_os_free(rgba);
     if (bmh) hb_os_free(bmh);
     if (ok) hb_silver_home_reload();
     return ok;
@@ -777,14 +719,6 @@ static void set_notice(const char *message)
     if (s_message) lv_label_set_text(s_message, s_notice);
 }
 
-static void clear_stage(void)
-{
-    for (int i = 0; i < s_item_count; ++i) {
-        s_items[i].stage = 0u;
-        s_items[i].stage_path[0] = '\0';
-    }
-}
-
 static void show_icon_preview(void);
 static void show_icon_picker(void);
 static void show_batch_picker(void);
@@ -792,7 +726,7 @@ static void show_batch_picker(void);
 static void on_cancel(lv_event_t *event)
 {
     (void)event;
-    clear_stage();
+    s_space = NULL;         /* Home frees the block */
     if (s_return_home) s_return_home();
 }
 
@@ -837,7 +771,8 @@ static void on_change_page(lv_event_t *event)
 
 static void on_page_swipe(lv_event_t *event)
 {
-    if (lv_event_get_code(event) != LV_EVENT_GESTURE) return;
+    /* The handler stays on the screen object after the icon screens are closed */
+    if (!s_space || lv_event_get_code(event) != LV_EVENT_GESTURE) return;
     lv_indev_t *indev = lv_indev_active();
     if (!indev) return;
     int pages = (s_item_count + ICON_PAGE_SIZE - 1) / ICON_PAGE_SIZE;
@@ -888,15 +823,13 @@ static void header(lv_obj_t *screen, const char *title, void (*back)(lv_event_t 
 
 static void add_background(void)
 {
-    bool custom = make_background();
     lv_obj_t *image = lv_image_create(s_screen);
-    lv_image_set_src(image, &s_background_dsc);
     lv_obj_set_pos(image, 0, 0); lv_obj_set_size(image, SCREEN_W, SCREEN_H);
     lv_obj_clear_flag(image, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    (void)custom;
+    lv_obj_add_event_cb(image, on_draw_background, LV_EVENT_DRAW_MAIN, NULL);
 }
 
-static void add_tile(int index, int local)
+static void add_tile(int index, int local, uint8_t *work)
 {
     int col_n = local % 2, row = local / 2;
     lv_obj_t *tile = lv_obj_create(s_screen);
@@ -929,7 +862,7 @@ static void add_tile(int index, int local)
     s_thumb_dsc[local].header.h = ICON_THUMB_SIZE;
     s_thumb_dsc[local].header.stride = ICON_THUMB_SIZE * 2u;
     s_thumb_dsc[local].data_size = sizeof(s_thumb[local]);
-    if (!render_icon_thumb(index, local, s_thumb[local]))
+    if (!render_icon_thumb(index, local, s_thumb[local], work))
         memset(s_thumb[local], 0, sizeof(s_thumb[local]));
     s_thumb_dsc[local].data = (const uint8_t *)s_thumb[local];
     lv_obj_t *image = lv_image_create(tile);
@@ -982,7 +915,9 @@ static void show_icon_preview(void)
     int start = s_page * ICON_PAGE_SIZE;
     int end = start + ICON_PAGE_SIZE;
     if (end > s_item_count) end = s_item_count;
-    for (int i = start; i < end; ++i) add_tile(i, i - start);
+    uint8_t *work = hb_os_alloc(ICON_BYTES);
+    for (int i = start; i < end; ++i) add_tile(i, i - start, work);
+    hb_os_free(work);
 
     int dot_w = 6, gap = 7, total_w = pages * dot_w + (pages - 1) * gap;
     int x0 = (240 - total_w) / 2;
@@ -1185,20 +1120,21 @@ static void refresh_picker_thumbs(lv_obj_t *list)
     s_picker_thumb_first = first;
     char directory[192], full[ICON_PATH_SIZE];
     picker_dir_path(directory);
+    uint8_t *rgba = hb_os_alloc(PICKER_THUMB_SIZE * PICKER_THUMB_SIZE * 4u);
     int end = first + (int)PICKER_THUMB_SLOTS;
     if (end > s_picker_count) end = s_picker_count;
     for (int i = first; i < end; ++i) {
         if (s_picker_is_folder[i]) continue;
         lv_snprintf(full, sizeof(full), "%s/%s", directory, s_picker_names[i]);
         uint16_t *thumb = picker_thumb_pixels((uint32_t)i % PICKER_THUMB_SLOTS);
-        if (!load_png_path(full, s_small_wallpaper, PICKER_THUMB_SIZE,
-                           PICKER_THUMB_SIZE)) {
+        if (!rgba || !load_png_path(full, rgba, PICKER_THUMB_SIZE,
+                                    PICKER_THUMB_SIZE)) {
             for (uint32_t p = 0; p < PICKER_THUMB_SIZE * PICKER_THUMB_SIZE; ++p)
                 thumb[p] = 0xffffu;
             continue;
         }
         for (uint32_t p = 0; p < PICKER_THUMB_SIZE * PICKER_THUMB_SIZE; ++p) {
-            const uint8_t *src = s_small_wallpaper + p * 4u;
+            const uint8_t *src = rgba + p * 4u;
             uint32_t a = src[3];
             uint32_t r = (src[0] * a + 255u * (255u - a) + 127u) / 255u;
             uint32_t g = (src[1] * a + 255u * (255u - a) + 127u) / 255u;
@@ -1207,6 +1143,7 @@ static void refresh_picker_thumbs(lv_obj_t *list)
                                   ((g >> 2u) << 5u) | (b >> 3u));
         }
     }
+    hb_os_free(rgba);
 }
 
 static void picker_scroll_cb(lv_event_t *event)
@@ -1302,16 +1239,20 @@ static void show_batch_picker(void)
     scan_picker(); show_icon_picker();
 }
 
-void themer_icons_open(lv_obj_t *screen, void (*return_home)(void))
+/* False when there is not enough memory; the screen is untouched then */
+bool themer_icons_open(lv_obj_t *screen, void (*return_home)(void))
 {
-    if (!screen) return;
+    icon_space_t *space = screen ? (icon_space_t *)themer_block_resize(sizeof(*space), 0) : NULL;
+    if (!space) return false;
+    s_space = space;
     s_screen = screen; s_return_home = return_home; s_page = 0;
-    memset(s_items, 0, sizeof(s_items));
     if (s_gesture_screen != screen) {
         lv_obj_add_event_cb(s_screen, on_page_swipe, LV_EVENT_GESTURE, NULL);
         s_gesture_screen = screen;
     }
-    scan_apps(); clear_stage();
+    scan_apps();
+    load_background();
     s_picker_item = -1;
     show_icon_preview();
+    return true;
 }

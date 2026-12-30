@@ -58,9 +58,9 @@ This is version 5.1.
 6. Return to the **Home Screen**. Themer should appear as an app icon. If the Home Screen has not refreshed, open **Settings** and return to **Home**.
 7. Open Themer once, wait until its menu appears, then restart the iPod. This turns on the parts that work outside the app: icons, wallpaper and the Home Screen arrangement.
 
-### To update from version 5:
+### To update from version 5 or an earlier build of 5.1:
 
-1. Copy only the new `Themer.nanoapp` folder into the iPod's `Apps` folder and replace the old one. Do not copy the `Data` folder from the ZIP: replacing the one on the iPod would delete your wallpapers, icons and settings.
+1. Copy only the new `Themer.nanoapp` folder into the iPod's `Apps` folder and replace the old one. Copy the whole folder: the previews of the stock icons and wallpapers are separate files in it now. Do not copy the `Data` folder from the ZIP: replacing the one on the iPod would delete your wallpapers, icons and settings.
 2. Eject the iPod, open Themer once, wait until its menu appears, then restart the iPod.
 
 Themer adds its parts to `/Library/resident.hbapp` when it is opened. It keeps a copy of the previous file next to it (`resident.hbapp.themer-v10.bak` or `resident.hbapp.themer-home.bak`). After you reinstall or update NanoApps, open Themer and restart again.
@@ -114,6 +114,8 @@ If you try to open a wallpaper and see `This image is too large to open`, or an 
 
 This is caused by iPod limitations, not Themer itself.
 
+Resetting a wallpaper or icons gives back the original pictures at once, but the iPod gets the memory of the replaced ones back only after a restart.
+
 ## Build
 
 Themer is written in C and uses the NanoApps SDK and LVGL.
@@ -134,7 +136,7 @@ make -C themer
 
 The app is written to `themer/build/themer.hbapp`.
 
-The first build also compiles LVGL. The app Makefile applies the included LodePNG patch when needed.
+The first build also compiles LVGL, with only the parts Themer uses (`LV_SMALL` in `build-support/sdk/hb_app.mk`). The app Makefile applies the included LodePNG patch when needed.
 
 ## Package
 
@@ -152,6 +154,7 @@ Extract the app folder into `Apps` on a compatible iPod and eject it safely.
 
 ```text
 themer/          Main Themer source, metadata and app icon
+  bundle/        Files copied into Themer.nanoapp: previews of the stock icons and wallpapers
   home_order/    Home Screen add-on: arrangement and deleted apps
   tests/         Tests that run on a computer
 build-support/
@@ -168,9 +171,9 @@ Start with [themer.c](themer/themer.c) for the main menu, wallpapers and system 
 
 [home_order.c](themer/home_order/home_order.c) is one of them. It is built into the app as `themer/home_order_extension.h`; run `make -C themer/home_order` after changing it. Its layout code is based on Layouts for [NanoApps](https://github.com/nfzerox/NanoApps).
 
-Run the tests with `python3 themer/tests/test_patcher.py` and, with `unicorn` installed, `python3 themer/tests/test_home_order.py`.
+The iPod loads an app, its variables included, as one block of memory and does not open it when no free block is that large. Themer needs about 420 KB. To keep it there, do not add large static buffers: [themer_memory.h](themer/themer_memory.h) explains where pictures go instead.
 
-`themer_assets.c` contains embedded preview assets.
+Run the tests with `python3 themer/tests/test_patcher.py` and, with `unicorn` installed, `python3 themer/tests/test_home_order.py` and `python3 themer/tests/test_app.py`. The last one runs the app you built in an emulator, checks what its screens show and how much memory they use, and takes a few minutes.
 
 ## Credits and license
 

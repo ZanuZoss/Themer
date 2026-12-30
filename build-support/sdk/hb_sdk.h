@@ -211,6 +211,11 @@ uint32_t hb_fs_read_at(const char *path, void *buf, uint32_t max_size, int volum
 uint32_t hb_fs_size_at(const char *path, int volume);
 /* hb_fs_read on the disk volume in <= 256 KB read calls (for large images). */
 uint32_t hb_fs_read_chunked(const char *path, void *buf, uint32_t max_size);
+/* Reads the whole file through buf, one piece at a time, until `piece` returns
+   false. `piece` must not use other hb_fs functions. */
+bool hb_fs_read_pieces(const char *path, void *buf, uint32_t size,
+                       bool (*piece)(const uint8_t *data, uint32_t size, void *context),
+                       void *context);
 
 /* Directory iteration. Opaque storage; pass the same hb_dir_t through
    open / next / close. Caller owns the buffer.

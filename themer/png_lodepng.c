@@ -1,11 +1,11 @@
 /*
  * App-local LodePNG decoder. NanoApps disables LVGL's shared PNG decoder to
  * keep every app small, so Themer compiles only the decoder into its own app.
- * LodePNG's temporary buffers use the OS heap; its LVGL decoder returns an
- * owned draw buffer, which Themer reads and destroys after resampling.
+ * LodePNG's temporary buffers use the OS heap and are gone when a call returns.
  */
 #include "lvgl/lvgl.h"
 #include "hb_heap.h"
+#include "themer_png.h"
 
 #include <limits.h>
 #include <stddef.h>
@@ -18,10 +18,10 @@
 #define LODEPNG_NO_COMPILE_DISK
 #define LODEPNG_NO_COMPILE_ANCILLARY_CHUNKS
 #define LODEPNG_NO_COMPILE_ALLOCATORS
-/* App only switch: let decodeGeneric return its unfiltered buffer directly */
-unsigned themer_lodepng_raw_output = 0;
 unsigned themer_lodepng_stream_output = 0;
-unsigned char themer_lodepng_stream_window[65536];
+/* The patched inflater names an array; here it is a heap block that exists only while a picture is decoded */
+unsigned char (*themer_lodepng_window)[] = NULL;
+#define themer_lodepng_stream_window (*themer_lodepng_window)
 size_t themer_lodepng_stream_total = 0;
 unsigned themer_lodepng_stream_error = 0;
 void (*themer_lodepng_stream_consumer)(const unsigned char *, size_t) = NULL;
@@ -34,15 +34,6 @@ typedef struct {
 } themer_lodepng_alloc_t;
 
 #define THEMER_LODEPNG_ALLOC_MAGIC 0x4c504e47u
-
-typedef struct {
-    unsigned color_type;
-    unsigned bitdepth;
-    unsigned palette_count;
-    unsigned key_defined;
-    unsigned key_r, key_g, key_b;
-    unsigned char palette[1024];
-} themer_png_mode_t;
 
 void *lodepng_malloc(size_t size)
 {
@@ -78,51 +69,6 @@ void lodepng_free(void *ptr)
     hb_os_free(block);
 }
 
-/* Decode native, non interlaced PNG pixels. The caller samples these directly
- * into the 240x432 target, so source images never need a second RGBA copy */
-unsigned themer_lodepng_decode_raw(const unsigned char *input,
-                                   size_t input_size,
-                                   unsigned char **pixels,
-                                   unsigned *width,
-                                   unsigned *height,
-                                   themer_png_mode_t *mode)
-{
-    LodePNGState state;
-    unsigned error;
-    *pixels = NULL;
-    *width = *height = 0;
-    memset(mode, 0, sizeof(*mode));
-    if (input_size < 29u || input[28] != 0u) return 82u;
-    lodepng_state_init(&state);
-    state.decoder.color_convert = 0;
-    themer_lodepng_raw_output = 1;
-    error = lodepng_decode(pixels, width, height, &state, input, input_size);
-    themer_lodepng_raw_output = 0;
-    if (!error) {
-        mode->color_type = state.info_png.color.colortype;
-        mode->bitdepth = state.info_png.color.bitdepth;
-        mode->key_defined = state.info_png.color.key_defined;
-        mode->key_r = state.info_png.color.key_r;
-        mode->key_g = state.info_png.color.key_g;
-        mode->key_b = state.info_png.color.key_b;
-        if (state.info_png.color.colortype == LCT_PALETTE) {
-            if (!state.info_png.color.palette || state.info_png.color.palettesize > 256u) {
-                error = 82u;
-            } else {
-                mode->palette_count = state.info_png.color.palettesize;
-                memcpy(mode->palette, state.info_png.color.palette,
-                       mode->palette_count * 4u);
-            }
-        }
-    }
-    lodepng_state_cleanup(&state);
-    if (error && *pixels) {
-        lodepng_free(*pixels);
-        *pixels = NULL;
-    }
-    return error;
-}
-
 void themer_lodepng_raw_pixel(const unsigned char *pixels, size_t index,
                               const themer_png_mode_t *source,
                               unsigned char rgba[4])
@@ -140,12 +86,6 @@ void themer_lodepng_raw_pixel(const unsigned char *pixels, size_t index,
     getPixelColorRGBA8(&rgba[0], &rgba[1], &rgba[2], &rgba[3], pixels,
                        index, &mode);
 }
-
-typedef void (*themer_png_row_callback)(const unsigned char *row, unsigned row_index,
-                                        unsigned width, unsigned x_start,
-                                        unsigned y_start, unsigned x_step,
-                                        unsigned y_step, const themer_png_mode_t *mode,
-                                        void *context);
 
 typedef struct {
     unsigned width, height, row_index, pass_index, pass_count;
@@ -241,6 +181,63 @@ static void themer_copy_png_mode(themer_png_mode_t *out, const LodePNGColorMode 
     }
 }
 
+static uint32_t be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void put_be32(uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)(value >> 24);
+    p[1] = (uint8_t)(value >> 16);
+    p[2] = (uint8_t)(value >> 8);
+    p[3] = (uint8_t)value;
+}
+
+/* Collapse consecutive IDAT chunks in the already allocated input buffer.
+ * This preserves image bytes and CRC while avoiding LodePNG's extra compressed
+ * data copy, which otherwise costs almost 1 MB on the Nano */
+bool themer_png_join_idat(uint8_t *file, uint32_t *size)
+{
+    uint32_t pos = 8u, count = 0, total = 0, last_end = 0;
+    uint32_t first = 0;
+    while (pos <= *size && *size - pos >= 12u) {
+        uint32_t chunk_size = be32(file + pos);
+        if (chunk_size > *size - pos - 12u) return false;
+        if (memcmp(file + pos + 4u, "IDAT", 4u) == 0) {
+            if (count && pos != last_end) return false;
+            if (!count) first = pos;
+            if (total > UINT32_MAX - chunk_size) return false;
+            ++count;
+            total += chunk_size;
+            last_end = pos + chunk_size + 12u;
+        }
+        if (memcmp(file + pos + 4u, "IEND", 4u) == 0) break;
+        pos += chunk_size + 12u;
+    }
+    if (count == 0u) return false;
+    if (count == 1u) return true;
+
+    uint32_t dst = first + 8u;
+    pos = first;
+    while (pos < last_end) {
+        uint32_t chunk_size = be32(file + pos);
+        if (memcmp(file + pos + 4u, "IDAT", 4u) != 0) break;
+        memmove(file + dst, file + pos + 8u, chunk_size);
+        dst += chunk_size;
+        pos += chunk_size + 12u;
+    }
+    uint32_t tail_dst = first + total + 12u;
+    memmove(file + tail_dst, file + last_end, *size - last_end);
+    put_be32(file + first, total);
+    memcpy(file + first + 4u, "IDAT", 4u);
+    put_be32(file + first + 8u + total,
+             lodepng_crc32(file + first + 4u, (size_t)total + 4u));
+    *size -= (count - 1u) * 12u;
+    return true;
+}
+
 /* Stream unfiltered scanlines through a small DEFLATE window and row buffers.
  * This lets Themer resize a large PNG without ever allocating a full source image */
 unsigned themer_lodepng_decode_rows(const unsigned char *input, size_t input_size,
@@ -310,7 +307,8 @@ unsigned themer_lodepng_decode_rows(const unsigned char *input, size_t input_siz
     if (!error) {
         row0 = (unsigned char *)lodepng_malloc(row_bytes);
         row1 = (unsigned char *)lodepng_malloc(row_bytes);
-        if (!row0 || !row1) error = 83u;
+        themer_lodepng_window = lodepng_malloc(THEMER_PNG_WINDOW);
+        if (!row0 || !row1 || !themer_lodepng_window) error = 83u;
     }
     if (!error) {
         memset(row0, 0, row_bytes);
@@ -350,8 +348,10 @@ unsigned themer_lodepng_decode_rows(const unsigned char *input, size_t input_siz
         if (!error && (inflated_size != expected_size ||
                        stream.pass_index != pass_count || stream.row_pos != 0u)) error = 91u;
     }
-    if (row0) lodepng_free(row0);
-    if (row1) lodepng_free(row1);
+    lodepng_free(row0);
+    lodepng_free(row1);
+    lodepng_free(themer_lodepng_window);
+    themer_lodepng_window = NULL;
     lodepng_state_cleanup(&state);
     return error;
 }

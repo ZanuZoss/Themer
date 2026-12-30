@@ -136,6 +136,14 @@ ifeq ($(LV_PERF),1)
   EXTRA_CFLAGS += -DHB_LV_PERF
 endif
 
+# LV_SMALL := 1 — only objects, labels, buttons and images, and a 128 KB widget
+# pool (see the end of lv_conf.h), for apps that have to open when little memory
+# is free. Its LVGL archive is separate too, and built on first use.
+LV_SMALL ?= 0
+ifeq ($(LV_SMALL),1)
+  EXTRA_CFLAGS += -DHB_LV_SMALL
+endif
+
 # All apps load at a high-DRAM window starting at 0x09280000 — far
 # above the SDK's high-RAM allocations (stub 0x09100000, file cache
 # 0x09118000, trace 0x09120000, shadow FB 0x09140000–0x09180000,
@@ -226,16 +234,18 @@ ifeq ($(LVGL_ENABLE),1)
   # link it directly so changes there don't force an archive rebuild.
   # Perf-instrumented apps compile LVGL differently (sysmon), so they get their
   # own archive — never mix -DHB_LV_PERF .o files into the regular one.
-  LVGL_BUILD := $(LVGL_DIR)/build_n7g$(if $(filter 1,$(LV_PERF)),_perf)
+  LVGL_BUILD := $(LVGL_DIR)/build_n7g$(if $(filter 1,$(LV_PERF)),_perf)$(if $(filter 1,$(LV_SMALL)),_small)
   LVGL_AR    := $(LVGL_BUILD)/liblvgl.a
   LVGL_OBJS  := $(patsubst $(LVGL_DIR)/%.c,$(LVGL_BUILD)/%.o,$(LVGL_SRCS))
 
   # LVGL apps are relocatable surface apps: the hb_lv_surface runtime (added via
   # SRCS in the LV_SURFACE block) owns display/input/lifecycle, so no takeover
   # hb_lvgl.c / hb_ui.c here.
+  ifneq ($(LV_SMALL),1)
   SDK_SRCS += $(SDK_DIR)/hb_t9.c $(SDK_DIR)/hb_swipe_row.c \
               $(SDK_DIR)/hb_status_bar.c \
               $(SDK_DIR)/hb_confirm.c $(SDK_DIR)/hb_vlist.c
+  endif
   LDLIBS_LVGL := $(LVGL_AR)
   # Surface apps don't use the basic-SDK input layer (hb_ui.c) — the hb_lv_surface
   # runtime owns the touch indev. (Non-LVGL apps keep hb_ui.c for hb_ui_poll.)
@@ -271,6 +281,10 @@ $(LVGL_BUILD)/%.o: $(LVGL_DIR)/%.c
 	@mkdir -p $(dir $@)
 	@echo "  CC  $(notdir $<)"
 	@$(CC) $(filter-out -I$(SDK_DIR),$(CFLAGS)) -I$(SDK_DIR) -c -o $@ $<
+
+ifeq ($(LV_SMALL),1)
+$(LVGL_OBJS): $(SDK_DIR)/lv_conf.h
+endif
 
 $(LVGL_AR): $(LVGL_OBJS)
 	@echo "  AR  $@"

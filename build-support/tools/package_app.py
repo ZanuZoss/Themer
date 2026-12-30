@@ -8,6 +8,9 @@ folder into Apps on the iPod, then eject. The resulting device layout is:
     Apps/My App.nanoapp/app.hbapp
     Apps/My App.nanoapp/icon.bin
 
+An app that reads its own files at run time keeps them in <source-folder>/bundle/;
+they are copied next to these three, folders included.
+
 Library/resident.hbapp supplies the shared runtime. Packages contain these three files,
 never startup files, a shared catalog, other apps or saved data. Home refreshes
 without rebooting; resident updates still require a restart.
@@ -75,8 +78,8 @@ def manifest_for(bundle, executable, icon, minimum_resident=0):
     return manifest
 
 
-def write_package(staged, output, minimum_resident=0):
-    """Accept one identity-keyed app, validate it, and publish exactly 3 files."""
+def write_package(staged, output, minimum_resident=0, bundle_dir=None):
+    """Accept one identity-keyed app, validate it, and publish its 3 files plus those in bundle_dir."""
     staged, output = Path(staged), Path(output)
     entries = folder_apps(staged, strict=True)
     if len(entries) != 1:
@@ -89,6 +92,11 @@ def write_package(staged, output, minimum_resident=0):
         f'{folder.name}/app.hbapp': executable,
         f'{folder.name}/icon.bin': icon,
     }
+    for path in sorted(Path(bundle_dir).rglob('*')) if bundle_dir else ():
+        if path.is_file() and not path.name.startswith('.'):
+            if (name := f'{folder.name}/{path.relative_to(bundle_dir).as_posix()}') in files:
+                raise ValueError('bundled file replaces a managed one: ' + name)
+            files[name] = path.read_bytes()
     output.parent.mkdir(parents=True, exist_ok=True)
     # Build privately then replace, so a failed build cannot leave a partial ZIP.
     with tempfile.TemporaryDirectory(dir=output.parent) as td:
@@ -108,6 +116,7 @@ def package_app(name, output=None):
         stage_app([name], out=Path(td) / 'stage')
         meta = plistlib.loads((app_path(name) / 'Info.plist').read_bytes())
         result = write_package(Path(td) / 'stage/Apps', output,
-                               int(meta.get('HBMinimumResidentVersion', 0)))
+                               int(meta.get('HBMinimumResidentVersion', 0)),
+                               bundle if (bundle := app_path(name) / 'bundle').is_dir() else None)
     print(f'Package: {result}\nUnzip, copy the app folder into Apps on the iPod, then eject. Home refreshes automatically.')
     return result

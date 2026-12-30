@@ -1,6 +1,7 @@
 APP_NAME := themer
-SRCS     := themer.c themer_icons.c themer_assets.c png_lodepng.c themer_branding.c themer_font12.c themer_v4_patcher.c
+SRCS     := themer.c themer_icons.c themer_memory.c png_lodepng.c themer_branding.c themer_font12.c themer_v4_patcher.c
 LV_SURFACE := 1
+LV_SMALL := 1
 SDK_DIR := ../build-support/sdk
 REPO_DIR := ../build-support
 include ../build-support/sdk/hb_app.mk

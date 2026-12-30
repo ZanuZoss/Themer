@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Embed the supplied iPod icon and wallpaper previews into Themer's app."""
+"""Make the stock icon and wallpaper previews Themer reads from its app folder (themer/bundle/Previews)."""
 from __future__ import annotations
 
 import argparse
@@ -7,23 +7,6 @@ from io import BytesIO
 from pathlib import Path
 
 from PIL import Image
-
-
-def c_array(name: str, data: bytes) -> str:
-    lines = [f"static const uint8_t {name}[] = {{"]
-    for i in range(0, len(data), 16):
-        lines.append("    " + ", ".join(f"0x{x:02x}" for x in data[i:i + 16]) + ",")
-    lines.append("};")
-    return "\n".join(lines)
-
-
-def png_bytes(path: Path, size: tuple[int, int] | None = None) -> bytes:
-    image = Image.open(path).convert("RGBA")
-    if size:
-        image = image.resize(size, Image.Resampling.LANCZOS)
-    out = BytesIO()
-    image.save(out, format="PNG", optimize=True)
-    return out.getvalue()
 
 
 def icon_rgb565a(path: Path) -> bytes:
@@ -75,26 +58,12 @@ def main() -> None:
     if len(icons) != 11 or len(wallpapers) != 50:
         raise SystemExit(f"expected 11 app icons and 50 full-size wallpapers; found {len(icons)} and {len(wallpapers)}")
 
-    parts = [
-        "/* Generated from the provided Desktop iPodsApps and allipodswallpapers. */",
-        '#include "themer_assets.h"',
-        "",
-    ]
-    for i, (_, data) in enumerate(icons):
-        parts.append(c_array(f"s_native_icon_{i}", data))
-    parts.append("")
-    for i, (_, data) in enumerate(wallpapers):
-        parts.append(c_array(f"s_default_wallpaper_{i}", data))
-    parts += ["", "const themer_icon_asset_t themer_native_icons[] = {"]
-    for i, (resource_id, data) in enumerate(icons):
-        parts.append(f"    {{0x{resource_id:08x}u, s_native_icon_{i}, {len(data)}u}},")
-    parts += ["};", f"const uint32_t themer_native_icon_count = {len(icons)}u;", "",
-              "const themer_png_asset_t themer_default_wallpapers[] = {"]
-    for i, (resource_id, data) in enumerate(wallpapers):
-        parts.append(f"    {{0x{resource_id:08x}u, s_default_wallpaper_{i}, {len(data)}u}},")
-    parts += ["};", f"const uint32_t themer_default_wallpaper_count = {len(wallpapers)}u;", ""]
-    args.output.write_text("\n".join(parts))
-    print(f"wrote {args.output} ({args.output.stat().st_size} bytes)")
+    args.output.mkdir(parents=True, exist_ok=True)
+    for resource_id, data in icons:
+        (args.output / f"icon-{resource_id:08x}.565a").write_bytes(data)
+    for resource_id, data in wallpapers:
+        (args.output / f"wallpaper-{resource_id:08x}.png").write_bytes(data)
+    print(f"wrote {len(icons) + len(wallpapers)} files to {args.output}")
 
 
 if __name__ == "__main__":

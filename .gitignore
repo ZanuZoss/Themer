@@ -3,3 +3,4 @@ __pycache__/
 /build/
 /themer/build/
 /themer/home_order/build/
+/build-support/lvgl/build_n7g_small/
