@@ -18,8 +18,7 @@
 
 Themer allows for customising assets of iPod nano operating system in a really easy way, without IPSW Restoring.
 
-Themer can change wallpapers and app icons. It supports `.png` and `.bmp` images, and you can resize or zoom an image to set it up as wallpaper. You can also change system colors.
-
+Themer can change wallpapers and app icons, it supports `.png`, `.jpg`, `.jpeg` and `.bmp` images, you can resize or zoom the image to set it up as wallpaper. You can also change system colors.
 Everything stays even after restarting the iPod.
 
 ## Features
@@ -46,8 +45,6 @@ Everything stays even after restarting the iPod.
   </a>
 </p>
 
-This is version 5.1.
-
 ### To install Themer manually:
 
 1. Connect the iPod to your computer and open it in **Finder** (Mac) or **File Explorer** (Windows).
@@ -58,18 +55,11 @@ This is version 5.1.
 6. Return to the **Home Screen**. Themer should appear as an app icon. If the Home Screen has not refreshed, open **Settings** and return to **Home**.
 7. Open Themer once, wait until its menu appears, then restart the iPod. This turns on the parts that work outside the app: icons, wallpaper and the Home Screen arrangement.
 
-### To update from version 5 or an earlier build of 5.1:
-
-1. Copy only the new `Themer.nanoapp` folder into the iPod's `Apps` folder and replace the old one. Copy the whole folder: the previews of the stock icons and wallpapers are separate files in it now. Do not copy the `Data` folder from the ZIP: replacing the one on the iPod would delete your wallpapers, icons and settings.
-2. Eject the iPod, open Themer once, wait until its menu appears, then restart the iPod.
-
-Themer adds its parts to `/Library/resident.hbapp` when it is opened. It keeps a copy of the previous file next to it (`resident.hbapp.themer-v10.bak` or `resident.hbapp.themer-home.bak`). After you reinstall or update NanoApps, open Themer and restart again.
-
 ## To add Wallpapers
 
 1. Connect the iPod to your computer and open it in **Finder** (Mac) or **File Explorer** (Windows).
 2. Open `/Data/Themer/Wallpapers`.
-3. Copy supported `.png`, `.bmp` or `.jpg` files into the `Wallpapers` folder. For BMP images, use uncompressed 24-bit or 32-bit. For JPEG, use normal (RGB or grayscale) pictures, not CMYK.
+3. Copy supported `.png`, `.jpg`, `.jpeg` and `.bmp` files into the `Wallpapers` folder. For BMP images, use uncompressed 24-bit or 32-bit. For JPEG, use normal (RGB or grayscale) pictures, not CMYK.
 4. Eject the iPod safely.
 5. In Themer, tap **Wallpapers**, choose an image, adjust its crop with pinch and drag, then tap **Apply**. Tap **Cancel** to leave the wallpaper unchanged.
 
@@ -77,7 +67,7 @@ Themer adds its parts to `/Library/resident.hbapp` when it is opened. It keeps a
 
 1. Connect the iPod to your computer and open it in **Finder** (Mac) or **File Explorer** (Windows).
 2. Open `/Data/Themer/Icons`.
-3. Copy supported `.png` or `.bmp` files into the `Icons` folder. For BMP images, use uncompressed 24-bit or 32-bit. JPEG is not supported yet.
+3. Copy supported `.png`, `.jpg`, `.jpeg` and `.bmp` files into the `Icons` folder. For BMP images, use uncompressed 24-bit or 32-bit. JPEG is not supported yet.
 4. Eject the iPod safely.
 5. In Themer, tap **App Icons**, choose an icon you want to change, then tap **Apply**. Tap **Cancel** to leave the app icons unchanged.
 
@@ -85,7 +75,7 @@ Themer adds its parts to `/Library/resident.hbapp` when it is opened. It keeps a
 
 1. Connect the iPod to your computer and open it in **Finder** (Mac) or **File Explorer** (Windows), then open `/Data/Themer/Icons`.
 2. Create a new folder inside `/Data/Themer/Icons`.
-3. Put supported `.png` or `.bmp` icon files inside that folder and rename each file to match the target app name (for example, `Music.png` or `Themer.png`). For BMP images, use uncompressed 24-bit or 32-bit.
+3. Put supported `.png`, `.jpg`, `.jpeg` and `.bmp` icon files inside that folder and rename each file to match the target app name (for example, `Music.png` or `Themer.png`). For BMP images, use uncompressed 24-bit or 32-bit.
 4. Eject the iPod safely and wait until it is no longer mounted before disconnecting it.
 
 ## To use Icon Packs
@@ -101,12 +91,6 @@ Arrange your apps as usual. The arrangement is saved every time you change it an
 - When you delete an app, the apps after it move up.
 - New apps are added at the end.
 - If you chose a startup default in the Layouts app, that is used until you move an app. Layouts ignores changes during the first 30 seconds or so after startup, and every change restarts that wait, so give it a moment before moving anything. Your saved layouts are not changed.
-
-## Deleted apps
-
-When an app has been gone for two startups in a row, Themer deletes its themed icon and its folder in `/Data` (the one with the app's name), **including saved games and other files in it**. To keep them, copy the folder to your computer before deleting the app.
-
-These folders are never deleted: `Notes`, `Paint`, `Passwords`, `Contacts`, `Calendar`, `Reminders`, `Wallet`, `Books`, `CountdownDays`, `Themer`, `Settings`, `Tethering` and `HomeSnapshots`.
 
 ## What does "image too large" or "black icon" mean?
 
