@@ -8,6 +8,7 @@
 #include "lvgl/lvgl.h"
 #include "themer_memory.h"
 #include "themer_png.h"
+#include "themer_jpg.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -30,10 +31,14 @@ extern const lv_font_t lv_font_montserrat_12;
 #define ICON_SAVED_MAGIC  0x31434954u /* TIC1 */
 #define ICON_COUNT_MAX    64
 #define ICON_PAGE_SIZE    6
-#define ICON_THUMB_SIZE   100
+#define ICON_THUMB_SIZE   86
+#define ICON_LABEL_HEIGHT 30
 #define PICKER_THUMB_SIZE 32u
 #define PICKER_THUMB_SLOTS 7u
 #define PICKER_ITEMS_MAX  64
+#define VISIBILITY_MAX    96
+#define HIDDEN_APP_FILE   "/Data/Themer/Settings/hidden_apps.txt"
+#define HIDDEN_TEXT_MAX   4096u
 #define PICKER_NAME_SIZE  96
 #define ICON_PATH_SIZE    288
 #define SCREEN_W          240u
@@ -55,16 +60,38 @@ typedef struct {
     char folder[64];
     uint32_t id;
     bool native;
-    uint8_t stage; /* 0 unchanged, 1 use selected PNG, 2 reset */
+    uint8_t stage; /* 0 unchanged, 1 use selected picture, 2 reset */
     char stage_path[ICON_PATH_SIZE];
 } icon_item_t;
+
+typedef struct {
+    char sbid[24];
+    char name[64];
+    uint8_t hidden;
+} app_visibility_t;
+
+typedef struct {
+    app_visibility_t items[VISIBILITY_MAX];
+    char hidden_text[HIDDEN_TEXT_MAX + 1u];
+    uint32_t hidden_len, count;
+} visibility_space_t;
 
 /* Everything the icon screens show, in the screen's block (themer_memory.h). NULL while they are closed */
 typedef struct {
     icon_item_t items[ICON_COUNT_MAX];
     char picker_names[PICKER_ITEMS_MAX][PICKER_NAME_SIZE];
     bool picker_is_folder[PICKER_ITEMS_MAX];
-    uint16_t thumb[ICON_PAGE_SIZE][ICON_THUMB_SIZE * ICON_THUMB_SIZE];
+    uint8_t picker_thumb_ready[PICKER_ITEMS_MAX];
+    /* The grid and the picker never show at the same time.  The picker
+     * keeps every thumbnail, so scrolling does not decode the same icons
+     * again at each row. */
+    union {
+        uint16_t grid[ICON_PAGE_SIZE][ICON_THUMB_SIZE * ICON_THUMB_SIZE];
+        uint16_t picker[PICKER_ITEMS_MAX][PICKER_THUMB_SIZE * PICKER_THUMB_SIZE];
+        visibility_space_t visibility;
+    } thumbs;
+    /* One pre-rendered neighbouring page makes the next swipe instant. */
+    uint16_t prefetch[ICON_PAGE_SIZE][ICON_THUMB_SIZE * ICON_THUMB_SIZE];
     enum { WALLPAPER_NONE, WALLPAPER_BMH, WALLPAPER_SMALL } wallpaper_kind;
     union {
         uint8_t bmh[BMH_WP_BYTES];                      /* the applied wallpaper's file */
@@ -75,7 +102,8 @@ static icon_space_t *s_space;
 #define s_items            (s_space->items)
 #define s_picker_names     (s_space->picker_names)
 #define s_picker_is_folder (s_space->picker_is_folder)
-#define s_thumb            (s_space->thumb)
+#define s_thumb            (s_space->thumbs.grid)
+#define s_picker_thumbs    (s_space->thumbs.picker)
 static int s_item_count;
 static int s_page;
 static int s_transition_direction;
@@ -86,15 +114,22 @@ static lv_obj_t *s_message;
 static lv_obj_t *s_apply_button;
 static void (*s_return_home)(void);
 static bool s_batch_picker;
+static bool s_visibility_mode;
 static int s_picker_item;
 static char s_picker_folder[128];
 static int s_picker_count;
-static lv_image_dsc_t s_picker_thumb_dsc[PICKER_THUMB_SLOTS];
+static lv_image_dsc_t s_picker_thumb_dsc[PICKER_ITEMS_MAX];
 static int s_picker_thumb_first = -1;
+static int s_prefetch_page = -1, s_prefetch_wanted = -1;
+static lv_timer_t *s_prefetch_timer;
+static bool s_show_prefetched;
 static char s_notice[96];
 
 static bool existing_buffer(volatile uint32_t *entry, uint32_t id, uint8_t **out);
 static void scan_picker(void);
+static bool visibility_hidden(const char *id);
+static void visibility_add_item(const char *id, const char *name, bool hidden);
+static void prefetch_cancel(void);
 
 static const struct { const char *sbid; uint32_t id; const char *name; } s_native_order[] = {
     {"SBMusic",       0x0dad029au, "Music"},
@@ -179,6 +214,31 @@ static bool name_equal(const char *a, const char *b)
 {
     while (*a && *b) if (fold_ascii(*a++) != fold_ascii(*b++)) return false;
     return *a == *b;
+}
+
+static bool ends_jpg(const char *name)
+{
+    size_t n = strlen(name);
+    if (n >= 4u && name[n - 4] == '.' &&
+        fold_ascii(name[n - 3]) == 'j' && fold_ascii(name[n - 2]) == 'p' &&
+        fold_ascii(name[n - 1]) == 'g') return true;
+    return n >= 5u && name[n - 5] == '.' &&
+           fold_ascii(name[n - 4]) == 'j' && fold_ascii(name[n - 3]) == 'p' &&
+           fold_ascii(name[n - 2]) == 'e' && fold_ascii(name[n - 1]) == 'g';
+}
+
+static bool ends_image(const char *name)
+{
+    return ends_png(name) || ends_jpg(name);
+}
+
+/* Extension length of a supported icon image, or 0. */
+static size_t image_stem_length(const char *name)
+{
+    size_t n = strlen(name);
+    if (ends_png(name) || (n >= 4u && ends_jpg(name) && name[n - 4] == '.')) return n - 4u;
+    if (n >= 5u && ends_jpg(name) && name[n - 5] == '.') return n - 5u;
+    return 0;
 }
 
 static bool is_ios_folder(const char *name)
@@ -340,7 +400,7 @@ static void scan_apps(void)
     hb_dir_t dir;
     bool is_dir = false;
     char name[96];
-    if (home_count && hb_fs_dir_open(&dir, APP_DIR, false)) {
+    if ((home_count || s_visibility_mode) && hb_fs_dir_open(&dir, APP_DIR, false)) {
         while (folder_count < ICON_COUNT_MAX &&
                hb_fs_dir_next(&dir, name, sizeof(name), &is_dir)) {
             size_t n = strlen(name);
@@ -393,6 +453,17 @@ static void scan_apps(void)
         lv_strlcpy(item->sbid, sbid, sizeof(item->sbid));
         ++s_item_count;
     }
+    if (s_visibility_mode) {
+        visibility_space_t *v = &s_space->thumbs.visibility;
+        v->count = 0;
+        for (uint32_t n = 0; n < sizeof(s_native_order) / sizeof(s_native_order[0]); ++n)
+            if (stock_icon_available(s_native_order[n].id))
+                visibility_add_item(s_native_order[n].sbid, s_native_order[n].name,
+                                    visibility_hidden(s_native_order[n].sbid));
+        for (int a = 0; a < app_count; ++a)
+            visibility_add_item(scan->app[a].sbid, scan->app[a].name,
+                                visibility_hidden(scan->app[a].sbid));
+    }
     hb_os_free(scan);
 }
 
@@ -431,7 +502,10 @@ static bool decode_png(uint8_t *png, uint32_t size, uint8_t *rgba,
             ((uint32_t)png[18] << 8) | png[19];
     fit.h = ((uint32_t)png[20] << 24) | ((uint32_t)png[21] << 16) |
             ((uint32_t)png[22] << 8) | png[23];
-    if (!fit.w || !fit.h || fit.w > 8192u || fit.h > 8192u) return false;
+    /* Keep the old icon limit. Row decoding saves memory for a big image,
+     * but an oversized icon would still spend far too long in the UI. */
+    if (!fit.w || !fit.h || fit.w > 2048u || fit.h > 2048u ||
+        (uint64_t)fit.w * fit.h > 1048576u) return false;
     if (fit.w * height > fit.h * width) fit.fit_h = fit.h * width / fit.w;
     else fit.fit_w = fit.w * height / fit.h;
     if (!fit.fit_w) fit.fit_w = 1u;
@@ -444,15 +518,103 @@ static bool decode_png(uint8_t *png, uint32_t size, uint8_t *rgba,
     return themer_lodepng_decode_rows(png, size, &mode, fit_row, &fit) == 0u;
 }
 
-static bool load_png_path(const char *path, uint8_t *rgba,
-                          uint32_t width, uint32_t height)
+typedef struct {
+    uint8_t *rgb;                   /* upright RGB at the decoded size */
+    uint32_t w, h, out_w, out_h;
+    int orient;
+} icon_jpeg_t;
+
+static void icon_jpeg_row(void *context, const uint8_t *rgba, uint32_t y)
+{
+    icon_jpeg_t *jpg = (icon_jpeg_t *)context;
+    for (uint32_t x = 0; x < jpg->w; ++x) {
+        uint32_t right = jpg->w - 1u - x, below = jpg->h - 1u - y, dx, dy;
+        switch (jpg->orient) {
+        case 2: dx = right; dy = y; break;
+        case 3: dx = right; dy = below; break;
+        case 4: dx = x; dy = below; break;
+        case 5: dx = y; dy = x; break;
+        case 6: dx = below; dy = x; break;
+        case 7: dx = below; dy = right; break;
+        case 8: dx = y; dy = right; break;
+        default: dx = x; dy = y; break;
+        }
+        uint8_t *d = jpg->rgb + ((size_t)dy * jpg->out_w + dx) * 3u;
+        d[0] = rgba[4u * x + 2u];
+        d[1] = rgba[4u * x + 1u];
+        d[2] = rgba[4u * x];
+    }
+}
+
+/* Decode an icon at the smallest JPEG size that still covers its target. */
+static bool decode_jpg(uint8_t *file, uint32_t size, uint8_t *rgba,
+                       uint32_t width, uint32_t height)
+{
+    themer_jpg_info_t info;
+    if (themer_jpg_info(file, size, &info) != THEMER_JPG_OK) return false;
+    if (info.w > 2048u || info.h > 2048u ||
+        (uint64_t)info.w * info.h > 1048576u) return false;
+
+    bool sideways = info.orient >= 5;
+    uint32_t full_w = sideways ? info.h : info.w;
+    uint32_t full_h = sideways ? info.w : info.h;
+    uint32_t n = 1u;
+    while (n < 8u && (((full_w * n + 7u) / 8u) < width ||
+                      ((full_h * n + 7u) / 8u) < height)) n *= 2u;
+
+    icon_jpeg_t jpg;
+    memset(&jpg, 0, sizeof(jpg));
+    jpg.w = (info.w * n + 7u) / 8u;
+    jpg.h = (info.h * n + 7u) / 8u;
+    jpg.out_w = sideways ? jpg.h : jpg.w;
+    jpg.out_h = sideways ? jpg.w : jpg.h;
+    jpg.orient = info.orient;
+    uint64_t bytes = (uint64_t)jpg.out_w * jpg.out_h * 3u;
+    if (bytes > UINT32_MAX) return false;
+    jpg.rgb = hb_os_alloc((uint32_t)bytes);
+    if (!jpg.rgb) return false;
+    int error = themer_jpg_decode(file, size, (int)n, icon_jpeg_row, &jpg);
+    bool ok = error == THEMER_JPG_OK;
+    if (ok) {
+        uint32_t fit_w = width, fit_h = height;
+        if ((uint64_t)jpg.out_w * height > (uint64_t)jpg.out_h * width)
+            fit_h = (uint32_t)((uint64_t)jpg.out_h * width / jpg.out_w);
+        else
+            fit_w = (uint32_t)((uint64_t)jpg.out_w * height / jpg.out_h);
+        if (!fit_w) fit_w = 1u;
+        if (!fit_h) fit_h = 1u;
+        uint32_t left = (width - fit_w) / 2u, top = (height - fit_h) / 2u;
+        memset(rgba, 0, width * height * 4u);
+        for (uint32_t y = 0; y < fit_h; ++y) {
+            uint32_t sy = y * jpg.out_h / fit_h;
+            for (uint32_t x = 0; x < fit_w; ++x) {
+                uint32_t sx = x * jpg.out_w / fit_w;
+                const uint8_t *s = jpg.rgb + ((size_t)sy * jpg.out_w + sx) * 3u;
+                uint8_t *d = rgba + ((y + top) * width + x + left) * 4u;
+                /* Icon cache pixels are B, G, R, A, matching decode_png(). */
+                d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 0xffu;
+            }
+        }
+    }
+    hb_os_free(jpg.rgb);
+    return ok;
+}
+
+/* An icon may be PNG or JPEG; the extension no longer decides the decoder. */
+static bool load_image_path(const char *path, uint8_t *rgba,
+                            uint32_t width, uint32_t height)
 {
     uint32_t n = hb_fs_size(path);
-    if (n < 33u || n > 8u * 1024u * 1024u) return false;
+    if (n < 4u || n > 8u * 1024u * 1024u) return false;
     uint8_t *file = hb_os_alloc(n);
     if (!file) return false;
-    bool ok = hb_fs_read_chunked(path, file, n) == n &&
-              decode_png(file, n, rgba, width, height);
+    bool ok = false;
+    if (hb_fs_read_chunked(path, file, n) == n) {
+        if (n >= 33u && memcmp(file, "\x89PNG\r\n\x1a\n", 8u) == 0)
+            ok = decode_png(file, n, rgba, width, height);
+        else if (file[0] == 0xffu && file[1] == 0xd8u)
+            ok = decode_jpg(file, n, rgba, width, height);
+    }
     hb_os_free(file);
     return ok;
 }
@@ -502,8 +664,8 @@ static bool item_thumb(int index, uint8_t *work)
 {
     icon_item_t *item = &s_items[index];
     char path[ICON_PATH_SIZE];
-    if (item->stage == 1u) return load_png_path(item->stage_path, work,
-                                               ICON_THUMB_SIZE, ICON_THUMB_SIZE);
+    if (item->stage == 1u) return load_image_path(item->stage_path, work,
+                                                 ICON_THUMB_SIZE, ICON_THUMB_SIZE);
     if (item->stage == 0u) {
         state_path(item, path);
         if (load_bmh(path, work)) { bmh_to_thumb(work); return true; }
@@ -593,7 +755,7 @@ static void load_background(void)
     }
     char path[64];
     lv_snprintf(path, sizeof(path), PREVIEW_DIR "/wallpaper-%08x.png", (unsigned)id);
-    s_space->wallpaper_kind = load_png_path(path, s_space->wallpaper.small, SMALL_WP_W, SMALL_WP_H) ?
+    s_space->wallpaper_kind = load_image_path(path, s_space->wallpaper.small, SMALL_WP_W, SMALL_WP_H) ?
         WALLPAPER_SMALL : WALLPAPER_NONE;
 }
 
@@ -630,9 +792,9 @@ static bool restore_live(int index)
            restore_live_item(&s_items[index]);
 }
 
-static bool build_bmh_from_png(const char *path, uint32_t id, uint8_t *bmh)
+static bool build_bmh_from_image(const char *path, uint32_t id, uint8_t *bmh)
 {
-    if (!load_png_path(path, bmh + 32u, 112u, 112u)) return false;
+    if (!load_image_path(path, bmh + 32u, 112u, 112u)) return false;
     if (hb_fs_read(THEMER_ICON_FILE, bmh, 32u) != 32u ||
         rd32(bmh + 16u) != 112u || rd32(bmh + 20u) != 112u ||
         rd32(bmh + 28u) != ICON_BYTES - 32u) return false;
@@ -700,7 +862,7 @@ static bool apply_staged(void)
             if (hb_fs_size(saved) && !hb_fs_remove(saved)) { ok = false; break; }
             if (!restore_live(i)) { ok = false; break; }
         } else {
-            if (!build_bmh_from_png(item->stage_path, item->id, bmh) ||
+            if (!build_bmh_from_image(item->stage_path, item->id, bmh) ||
                 !hb_fs_write(saved, bmh, ICON_BYTES) || !install_live_bmh(i, bmh)) {
                 ok = false; break;
             }
@@ -726,6 +888,8 @@ static void show_batch_picker(void);
 static void on_cancel(lv_event_t *event)
 {
     (void)event;
+    prefetch_cancel();
+    s_prefetch_page = -1;
     s_space = NULL;         /* Home frees the block */
     if (s_return_home) s_return_home();
 }
@@ -762,17 +926,20 @@ static void on_tile(lv_event_t *event)
 
 static void on_change_page(lv_event_t *event)
 {
-    s_page = (int)(intptr_t)lv_event_get_user_data(event);
-    if (s_page < 0) s_page = 0;
+    int page = (int)(intptr_t)lv_event_get_user_data(event);
+    if (page < 0) page = 0;
     int pages = (s_item_count + ICON_PAGE_SIZE - 1) / ICON_PAGE_SIZE;
-    if (s_page >= pages) s_page = pages - 1;
+    if (page >= pages) page = pages - 1;
+    if (page == s_page) return;
+    s_transition_direction = page > s_page ? -1 : 1;
+    s_page = page;
     show_icon_preview();
 }
 
 static void on_page_swipe(lv_event_t *event)
 {
     /* The handler stays on the screen object after the icon screens are closed */
-    if (!s_space || lv_event_get_code(event) != LV_EVENT_GESTURE) return;
+    if (!s_space || s_visibility_mode || lv_event_get_code(event) != LV_EVENT_GESTURE) return;
     lv_indev_t *indev = lv_indev_active();
     if (!indev) return;
     int pages = (s_item_count + ICON_PAGE_SIZE - 1) / ICON_PAGE_SIZE;
@@ -794,7 +961,7 @@ static void animate_tile_x(void *object, int32_t x)
     lv_obj_set_x((lv_obj_t *)object, x);
 }
 
-static void header(lv_obj_t *screen, const char *title, void (*back)(lv_event_t *))
+static lv_obj_t *header(lv_obj_t *screen, const char *title, void (*back)(lv_event_t *))
 {
     lv_obj_t *bar = lv_obj_create(screen);
     lv_obj_set_size(bar, 240, 48); lv_obj_set_pos(bar, 0, 0);
@@ -819,6 +986,7 @@ static void header(lv_obj_t *screen, const char *title, void (*back)(lv_event_t 
     lv_obj_set_style_bg_color(line, col(0xd1d1d6), 0);
     lv_obj_set_style_border_width(line, 0, 0);
     lv_obj_clear_flag(line, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    return name;
 }
 
 static void add_background(void)
@@ -829,13 +997,13 @@ static void add_background(void)
     lv_obj_add_event_cb(image, on_draw_background, LV_EVENT_DRAW_MAIN, NULL);
 }
 
-static void add_tile(int index, int local, uint8_t *work)
+static void add_tile(lv_obj_t *parent, int index, int local, uint8_t *work)
 {
     int col_n = local % 2, row = local / 2;
-    lv_obj_t *tile = lv_obj_create(s_screen);
+    lv_obj_t *tile = lv_obj_create(parent);
     int target_x = 2 + col_n * 120;
     lv_obj_set_size(tile, 116, 116);
-    lv_obj_set_pos(tile, target_x - s_transition_direction * 24, 36 + row * 116);
+    lv_obj_set_pos(tile, target_x, 36 + row * 116);
     lv_obj_set_style_bg_opa(tile, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(tile, 0, 0); lv_obj_set_style_pad_all(tile, 0, 0);
     lv_obj_set_style_shadow_width(tile, 0, 0);
@@ -843,16 +1011,6 @@ static void add_tile(int index, int local, uint8_t *work)
     lv_obj_clear_flag(tile, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(tile, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    if (s_transition_direction) {
-        lv_anim_t animation;
-        lv_anim_init(&animation);
-        lv_anim_set_var(&animation, tile);
-        lv_anim_set_values(&animation, target_x - s_transition_direction * 24,
-                           target_x);
-        lv_anim_set_time(&animation, 130);
-        lv_anim_set_exec_cb(&animation, animate_tile_x);
-        lv_anim_start(&animation);
-    }
     lv_obj_add_event_cb(tile, on_tile, LV_EVENT_CLICKED, (void *)(intptr_t)index);
 
     memset(&s_thumb_dsc[local], 0, sizeof(s_thumb_dsc[local]));
@@ -862,7 +1020,8 @@ static void add_tile(int index, int local, uint8_t *work)
     s_thumb_dsc[local].header.h = ICON_THUMB_SIZE;
     s_thumb_dsc[local].header.stride = ICON_THUMB_SIZE * 2u;
     s_thumb_dsc[local].data_size = sizeof(s_thumb[local]);
-    if (!render_icon_thumb(index, local, s_thumb[local], work))
+    if (!s_show_prefetched &&
+        !render_icon_thumb(index, local, s_thumb[local], work))
         memset(s_thumb[local], 0, sizeof(s_thumb[local]));
     s_thumb_dsc[local].data = (const uint8_t *)s_thumb[local];
     lv_obj_t *image = lv_image_create(tile);
@@ -875,8 +1034,9 @@ static void add_tile(int index, int local, uint8_t *work)
     lv_obj_add_flag(image, LV_OBJ_FLAG_GESTURE_BUBBLE);
 
     lv_obj_t *label = text(tile, s_items[index].name, 0xffffff, &lv_font_montserrat_12);
-    lv_obj_set_size(label, 114, 16);
-    lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+    lv_label_set_max_lines(label, 2);
+    lv_obj_set_size(label, 114, ICON_LABEL_HEIGHT);
     lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
     /* Keep the title below the full image canvas so it cannot cover any of
        the icon artwork */
@@ -884,11 +1044,65 @@ static void add_tile(int index, int local, uint8_t *work)
     lv_obj_add_flag(label, LV_OBJ_FLAG_GESTURE_BUBBLE);
 }
 
+static void prefetch_render(int page)
+{
+    uint8_t *work = hb_os_alloc(ICON_BYTES);
+    if (!work) return;
+    int start = page * ICON_PAGE_SIZE;
+    for (int local = 0; local < ICON_PAGE_SIZE; ++local) {
+        int index = start + local;
+        if (index < s_item_count) {
+            if (!render_icon_thumb(index, local, s_space->prefetch[local], work))
+                memset(s_space->prefetch[local], 0, sizeof(s_space->prefetch[local]));
+        } else {
+            memset(s_space->prefetch[local], 0, sizeof(s_space->prefetch[local]));
+        }
+    }
+    hb_os_free(work);
+}
+
+static void prefetch_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    s_prefetch_timer = NULL;
+    if (!s_space || s_visibility_mode || s_prefetch_wanted < 0) return;
+    int page = s_prefetch_wanted;
+    s_prefetch_wanted = -1;
+    prefetch_render(page);
+    s_prefetch_page = page;
+}
+
+static void prefetch_cancel(void)
+{
+    if (s_prefetch_timer) lv_timer_delete(s_prefetch_timer);
+    s_prefetch_timer = NULL;
+}
+
 static void show_icon_preview(void)
 {
+    int transition = s_transition_direction;
+    bool prefetched = transition && s_prefetch_page == s_page;
+    prefetch_cancel();
+    if (!transition) s_prefetch_page = -1;
+    if (prefetched) {
+        memcpy(s_thumb, s_space->prefetch, sizeof(s_thumb));
+        s_prefetch_page = -1;
+    }
+    s_show_prefetched = prefetched;
     lv_obj_clean(s_screen); s_message = NULL; s_apply_button = NULL;
     lv_obj_set_style_bg_color(s_screen, col(0x202020), 0);
     add_background();
+    /* Both pages are drawn by one sheet.  A swipe slides the whole sheet
+     * from the screen edge instead of nudging each tile by 24 pixels. */
+    lv_obj_t *sheet = lv_obj_create(s_screen);
+    lv_obj_set_size(sheet, SCREEN_W, SCREEN_H);
+    lv_obj_set_pos(sheet, -s_transition_direction * (int32_t)SCREEN_W, 0);
+    lv_obj_set_style_bg_opa(sheet, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(sheet, 0, 0);
+    lv_obj_set_style_pad_all(sheet, 0, 0);
+    lv_obj_set_style_radius(sheet, 0, 0);
+    lv_obj_set_style_shadow_width(sheet, 0, 0);
+    lv_obj_clear_flag(sheet, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *top = lv_obj_create(s_screen);
     lv_obj_set_size(top, 240, 36); lv_obj_set_pos(top, 0, 0);
     lv_obj_set_style_bg_color(top, col(0xf2f2f7), 0);
@@ -916,8 +1130,19 @@ static void show_icon_preview(void)
     int end = start + ICON_PAGE_SIZE;
     if (end > s_item_count) end = s_item_count;
     uint8_t *work = hb_os_alloc(ICON_BYTES);
-    for (int i = start; i < end; ++i) add_tile(i, i - start, work);
+    for (int i = start; i < end; ++i) add_tile(sheet, i, i - start, work);
     hb_os_free(work);
+    s_show_prefetched = false;
+    if (transition) {
+        lv_anim_t animation;
+        lv_anim_init(&animation);
+        lv_anim_set_var(&animation, sheet);
+        lv_anim_set_values(&animation, -transition * (int32_t)SCREEN_W, 0);
+        lv_anim_set_time(&animation, 180);
+        lv_anim_set_exec_cb(&animation, animate_tile_x);
+        lv_anim_set_path_cb(&animation, lv_anim_path_ease_out);
+        lv_anim_start(&animation);
+    }
 
     int dot_w = 6, gap = 7, total_w = pages * dot_w + (pages - 1) * gap;
     int x0 = (240 - total_w) / 2;
@@ -931,6 +1156,15 @@ static void show_icon_preview(void)
         lv_obj_add_event_cb(dot, on_change_page, LV_EVENT_CLICKED, (void *)(intptr_t)p);
     }
     s_transition_direction = 0;
+    if (s_item_count > ICON_PAGE_SIZE) {
+        int wanted = s_page + (transition > 0 ? -1 : 1);
+        if (wanted < 0 || wanted >= pages) wanted = s_page + (transition > 0 ? 1 : -1);
+        if (wanted >= 0 && wanted < pages && wanted != s_page) {
+            s_prefetch_wanted = wanted;
+            s_prefetch_timer = lv_timer_create(prefetch_timer_cb, 220, NULL);
+            if (s_prefetch_timer) lv_timer_set_repeat_count(s_prefetch_timer, 1);
+        }
+    }
 
     lv_obj_t *bar = lv_obj_create(s_screen);
     lv_obj_set_size(bar, 240, 42); lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -992,12 +1226,13 @@ static void picker_dir_path(char out[192])
 static void scan_picker(void)
 {
     s_picker_count = 0; hb_fs_mkdir("/Data/Themer"); hb_fs_mkdir(ICON_DIR);
+    memset(s_space->picker_thumb_ready, 0, sizeof(s_space->picker_thumb_ready));
     hb_dir_t dir; char name[PICKER_NAME_SIZE]; bool is_dir = false;
     char path[192]; picker_dir_path(path);
     if (!hb_fs_dir_open(&dir, path, false)) return;
     while (s_picker_count < PICKER_ITEMS_MAX &&
            hb_fs_dir_next(&dir, name, sizeof(name), &is_dir)) {
-        if (name[0] == '.' || (s_batch_picker && !is_dir) || (!is_dir && !ends_png(name))) continue;
+        if (name[0] == '.' || (s_batch_picker && !is_dir) || (!is_dir && !ends_image(name))) continue;
         if (!name[0] || strlen(name) >= PICKER_NAME_SIZE) continue;
         int at = s_picker_count++;
         lv_strlcpy(s_picker_names[at], name, sizeof(s_picker_names[at]));
@@ -1022,9 +1257,8 @@ static void on_picker_back(lv_event_t *event)
 
 static bool stem_matches(const char *filename, const char *app)
 {
-    size_t n = strlen(filename);
-    if (n < 5u || !ends_png(filename)) return false;
-    n -= 4u;
+    size_t n = image_stem_length(filename);
+    if (!n) return false;
     if (strlen(app) != n) return false;
     for (size_t i = 0; i < n; ++i)
         if (fold_ascii(filename[i]) != fold_ascii(app[i])) return false;
@@ -1038,8 +1272,7 @@ static bool pack_name_matches(const char *filename, const char *app)
 
 static uint16_t *picker_thumb_pixels(uint32_t slot)
 {
-    /* s_thumb is unused while the single app picker is visible */
-    return (uint16_t *)s_thumb + slot * PICKER_THUMB_SIZE * PICKER_THUMB_SIZE;
+    return s_picker_thumbs[slot];
 }
 
 static void on_picker_item(lv_event_t *event)
@@ -1089,7 +1322,7 @@ static void batch_folder(int folder_index)
     if (!hb_fs_dir_open(&dir, directory, false)) return;
     int changed = 0;
     while (hb_fs_dir_next(&dir, name, sizeof(name), &is_dir)) {
-        if (is_dir || !ends_png(name)) continue;
+        if (is_dir || !ends_image(name)) continue;
         for (int i = 0; i < s_item_count; ++i) {
             if (!pack_name_matches(name, s_items[i].name)) continue;
             char full[ICON_PATH_SIZE]; lv_snprintf(full, sizeof(full), "%s/%s", directory, name);
@@ -1124,24 +1357,28 @@ static void refresh_picker_thumbs(lv_obj_t *list)
     int end = first + (int)PICKER_THUMB_SLOTS;
     if (end > s_picker_count) end = s_picker_count;
     for (int i = first; i < end; ++i) {
-        if (s_picker_is_folder[i]) continue;
+        if (s_picker_is_folder[i] || s_space->picker_thumb_ready[i]) continue;
+        s_space->picker_thumb_ready[i] = 1;
         lv_snprintf(full, sizeof(full), "%s/%s", directory, s_picker_names[i]);
-        uint16_t *thumb = picker_thumb_pixels((uint32_t)i % PICKER_THUMB_SLOTS);
-        if (!rgba || !load_png_path(full, rgba, PICKER_THUMB_SIZE,
-                                    PICKER_THUMB_SIZE)) {
+        uint16_t *thumb = picker_thumb_pixels((uint32_t)i);
+        if (!rgba || !load_image_path(full, rgba, PICKER_THUMB_SIZE,
+                                      PICKER_THUMB_SIZE)) {
             for (uint32_t p = 0; p < PICKER_THUMB_SIZE * PICKER_THUMB_SIZE; ++p)
                 thumb[p] = 0xffffu;
-            continue;
+        } else {
+            for (uint32_t p = 0; p < PICKER_THUMB_SIZE * PICKER_THUMB_SIZE; ++p) {
+                const uint8_t *src = rgba + p * 4u;
+                uint32_t a = src[3];
+                /* load_image_path returns the icon cache's B,G,R,A order. */
+                uint32_t b = (src[0] * a + 255u * (255u - a) + 127u) / 255u;
+                uint32_t g = (src[1] * a + 255u * (255u - a) + 127u) / 255u;
+                uint32_t r = (src[2] * a + 255u * (255u - a) + 127u) / 255u;
+                thumb[p] = (uint16_t)(((r >> 3u) << 11u) |
+                                      ((g >> 2u) << 5u) | (b >> 3u));
+            }
         }
-        for (uint32_t p = 0; p < PICKER_THUMB_SIZE * PICKER_THUMB_SIZE; ++p) {
-            const uint8_t *src = rgba + p * 4u;
-            uint32_t a = src[3];
-            uint32_t r = (src[0] * a + 255u * (255u - a) + 127u) / 255u;
-            uint32_t g = (src[1] * a + 255u * (255u - a) + 127u) / 255u;
-            uint32_t b = (src[2] * a + 255u * (255u - a) + 127u) / 255u;
-            thumb[p] = (uint16_t)(((r >> 3u) << 11u) |
-                                  ((g >> 2u) << 5u) | (b >> 3u));
-        }
+        lv_obj_t *row = lv_obj_get_child(list, i);
+        if (row) lv_obj_invalidate(row);
     }
     hb_os_free(rgba);
 }
@@ -1154,6 +1391,9 @@ static void picker_scroll_cb(lv_event_t *event)
 
 static void show_icon_picker(void)
 {
+    prefetch_cancel();
+    s_prefetch_page = -1;
+    s_prefetch_wanted = -1;
     lv_obj_clean(s_screen); s_message = NULL; s_apply_button = NULL;
     lv_obj_set_style_bg_color(s_screen, col(0xf2f2f7), 0);
     const char *title = s_batch_picker ? "Choose Icon Folder" :
@@ -1182,7 +1422,7 @@ static void show_icon_picker(void)
     lv_obj_set_style_border_width(list, 0, 0); lv_obj_set_style_pad_all(list, 0, 0);
     lv_obj_set_style_pad_row(list, 1, 0); lv_obj_set_scroll_dir(list, LV_DIR_VER);
     s_picker_thumb_first = -1;
-    for (uint32_t i = 0; i < PICKER_THUMB_SLOTS; ++i) {
+    for (uint32_t i = 0; i < (uint32_t)s_picker_count; ++i) {
         lv_image_dsc_t *dsc = &s_picker_thumb_dsc[i];
         memset(dsc, 0, sizeof(*dsc));
         dsc->header.magic = LV_IMAGE_HEADER_MAGIC;
@@ -1193,10 +1433,9 @@ static void show_icon_picker(void)
         dsc->data_size = PICKER_THUMB_SIZE * PICKER_THUMB_SIZE * sizeof(uint16_t);
         dsc->data = (const uint8_t *)picker_thumb_pixels(i);
     }
-    refresh_picker_thumbs(list);
     lv_obj_add_event_cb(list, picker_scroll_cb, LV_EVENT_SCROLL, NULL);
     if (!s_picker_count) {
-        lv_obj_t *empty = text(list, s_batch_picker ? "No icon folders found" : "No PNG icons found",
+        lv_obj_t *empty = text(list, s_batch_picker ? "No icon folders found" : "No icon images found",
                               0x8e8e93, &lv_font_montserrat_16);
         lv_obj_align(empty, LV_ALIGN_TOP_MID, 0, 32); return;
     }
@@ -1210,7 +1449,7 @@ static void show_icon_picker(void)
                             LV_EVENT_CLICKED, (void *)(intptr_t)i);
         if (!s_picker_is_folder[i]) {
             lv_obj_t *image = lv_image_create(row);
-            lv_image_set_src(image, &s_picker_thumb_dsc[(uint32_t)i % PICKER_THUMB_SLOTS]);
+            lv_image_set_src(image, &s_picker_thumb_dsc[i]);
             lv_obj_set_size(image, PICKER_THUMB_SIZE, PICKER_THUMB_SIZE);
             lv_obj_align(image, LV_ALIGN_LEFT_MID, 13, 0);
             lv_obj_clear_flag(image, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
@@ -1231,6 +1470,7 @@ static void show_icon_picker(void)
             lv_obj_align(arrow, LV_ALIGN_RIGHT_MID, -10, 0);
         }
     }
+    refresh_picker_thumbs(list);
 }
 
 static void show_batch_picker(void)
@@ -1239,13 +1479,284 @@ static void show_batch_picker(void)
     scan_picker(); show_icon_picker();
 }
 
+static visibility_space_t *visibility(void)
+{
+    return &s_space->thumbs.visibility;
+}
+
+static bool visibility_hidden(const char *id)
+{
+    visibility_space_t *v = visibility();
+    uint32_t at = 0, length = (uint32_t)strlen(id);
+    while (at < v->hidden_len) {
+        uint32_t end = at;
+        while (end < v->hidden_len && v->hidden_text[end] != '|' &&
+               v->hidden_text[end] != '\n' && v->hidden_text[end] != '\r') ++end;
+        if (end - at == length && memcmp(v->hidden_text + at, id, length) == 0) return true;
+        while (end < v->hidden_len && v->hidden_text[end] != '\n') ++end;
+        while (end < v->hidden_len && (v->hidden_text[end] == '\n' || v->hidden_text[end] == '\r')) ++end;
+        at = end;
+    }
+    return false;
+}
+
+static void visibility_load(void)
+{
+    visibility_space_t *v = visibility();
+    uint32_t n = hb_fs_size(HIDDEN_APP_FILE);
+    if (n > HIDDEN_TEXT_MAX) n = 0;
+    if (n && hb_fs_read(HIDDEN_APP_FILE, v->hidden_text, n) != n) n = 0;
+    v->hidden_len = n;
+    v->hidden_text[n] = '\0';
+}
+
+static bool visibility_commit(void)
+{
+    visibility_space_t *v = visibility();
+    v->hidden_text[v->hidden_len] = '\0';
+    if (!v->hidden_len) return !hb_fs_exists(HIDDEN_APP_FILE) || hb_fs_remove(HIDDEN_APP_FILE);
+    return hb_fs_write(HIDDEN_APP_FILE, v->hidden_text, v->hidden_len);
+}
+
+static bool visibility_add(const char *id, const char *name)
+{
+    visibility_space_t *v = visibility();
+    uint32_t id_n = (uint32_t)strlen(id), name_n = (uint32_t)strlen(name);
+    if (visibility_hidden(id)) return true;
+    if (v->hidden_len + id_n + name_n + 2u > HIDDEN_TEXT_MAX) return false;
+    char *p = v->hidden_text + v->hidden_len;
+    memcpy(p, id, id_n); p += id_n; *p++ = '|';
+    memcpy(p, name, name_n); p += name_n; *p++ = '\n';
+    v->hidden_len = (uint32_t)(p - v->hidden_text);
+    *p = '\0';
+    return true;
+}
+
+static void visibility_remove(const char *id)
+{
+    visibility_space_t *v = visibility();
+    uint32_t length = (uint32_t)strlen(id), at = 0, keep = 0;
+    while (at < v->hidden_len) {
+        uint32_t end = at, id_end = at;
+        while (end < v->hidden_len && v->hidden_text[end] != '\n') ++end;
+        while (id_end < end && v->hidden_text[id_end] != '|') ++id_end;
+        if (id_end - at != length || memcmp(v->hidden_text + at, id, length) != 0) {
+            uint32_t line = end - at;
+            if (line && v->hidden_text[at + line - 1u] == '\r') --line;
+            if (keep != at) memmove(v->hidden_text + keep, v->hidden_text + at, line);
+            keep += line;
+            if (end < v->hidden_len) v->hidden_text[keep++] = '\n';
+        }
+        at = end < v->hidden_len ? end + 1u : end;
+    }
+    v->hidden_len = keep;
+    v->hidden_text[keep] = '\0';
+}
+
+static void visibility_add_item(const char *id, const char *name, bool hidden)
+{
+    visibility_space_t *v = visibility();
+    if (!id[0] || name_equal(id, "hb.themer") || v->count >= VISIBILITY_MAX) return;
+    for (uint32_t i = 0; i < v->count; ++i)
+        if (name_equal(v->items[i].sbid, id)) return;
+    app_visibility_t *item = &v->items[v->count++];
+    memset(item, 0, sizeof(*item));
+    lv_strlcpy(item->sbid, id, sizeof(item->sbid));
+    lv_strlcpy(item->name, name[0] ? name : id, sizeof(item->name));
+    item->hidden = hidden ? 1u : 0u;
+}
+
+static void visibility_collect(void)
+{
+    visibility_space_t *v = visibility();
+    uint32_t at = 0;
+    while (at < v->hidden_len) {
+        uint32_t end = at, bar = at;
+        while (end < v->hidden_len && v->hidden_text[end] != '\n') ++end;
+        while (bar < end && v->hidden_text[bar] != '|') ++bar;
+        uint32_t id_n = bar - at;
+        if (id_n && id_n < 24u) {
+            char id[24], name[65];
+            uint32_t name_at = bar < end ? bar + 1u : bar, name_n = end - name_at;
+            if (name_n && v->hidden_text[name_at + name_n - 1u] == '\r') --name_n;
+            if (id_n >= sizeof(id) || name_n > 64u) { at = end + 1u; continue; }
+            memcpy(id, v->hidden_text + at, id_n); id[id_n] = '\0';
+            memcpy(name, v->hidden_text + name_at, name_n); name[name_n] = '\0';
+            if (!name_equal(id, "hb.themer"))
+                visibility_add_item(id, name, true);
+        }
+        at = end < v->hidden_len ? end + 1u : end;
+    }
+}
+
+static void show_visibility_screen(void);
+
+static void on_visibility_toggle(lv_event_t *event)
+{
+    int index = (int)(intptr_t)lv_event_get_user_data(event);
+    visibility_space_t *v = visibility();
+    if (index < 0 || index >= (int)v->count) return;
+    app_visibility_t *item = &v->items[index];
+    bool ok;
+    if (item->hidden) {
+        visibility_remove(item->sbid);
+        ok = visibility_commit();
+        if (ok) {
+            item->hidden = 0u;
+            hb_silver_home_show_item(item->sbid);
+            hb_silver_home_reload();
+        }
+    } else {
+        ok = visibility_add(item->sbid, item->name) && visibility_commit();
+        if (ok) {
+            item->hidden = 1u;
+            hb_silver_home_hide_item(item->sbid);
+            hb_silver_home_reload();
+        }
+    }
+    if (!ok) lv_strlcpy(s_notice, "Could not save hidden apps", sizeof(s_notice));
+    show_visibility_screen();
+}
+
+static void on_visibility_show_all(lv_event_t *event)
+{
+    (void)event;
+    visibility_space_t *v = visibility();
+    for (uint32_t i = 0; i < v->count; ++i)
+        if (v->items[i].hidden) visibility_remove(v->items[i].sbid);
+    bool ok = visibility_commit();
+    if (ok) {
+        for (uint32_t i = 0; i < v->count; ++i) {
+            if (!v->items[i].hidden) continue;
+            v->items[i].hidden = 0u;
+            hb_silver_home_show_item(v->items[i].sbid);
+        }
+        hb_silver_home_reload();
+    }
+    if (!ok) lv_strlcpy(s_notice, "Could not save hidden apps", sizeof(s_notice));
+    show_visibility_screen();
+}
+
+static void on_visibility_back(lv_event_t *event)
+{
+    (void)event;
+    s_visibility_mode = false;
+    s_space = NULL;
+    if (s_return_home) s_return_home();
+}
+
+static void show_visibility_screen(void)
+{
+    visibility_space_t *v = visibility();
+    lv_obj_clean(s_screen); s_message = NULL; s_apply_button = NULL;
+    lv_obj_set_style_bg_color(s_screen, col(0xf2f2f7), 0);
+    lv_obj_set_style_bg_opa(s_screen, LV_OPA_COVER, 0);
+    lv_obj_t *title = header(s_screen, "Hide Apps", on_visibility_back);
+    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(title, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_t *hint = text(s_screen, s_notice[0] ? s_notice : "Tap an app to hide or show it.",
+                          0x636366, &lv_font_montserrat_12);
+    lv_obj_set_width(hint, 232);
+    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 51);
+
+    lv_obj_t *show_all = lv_button_create(s_screen);
+    lv_obj_set_size(show_all, 224, 38);
+    lv_obj_align(show_all, LV_ALIGN_TOP_MID, 0, 70);
+    button_style(show_all, false);
+    lv_obj_add_event_cb(show_all, on_visibility_show_all, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *show_label = text(show_all, "Show All Hidden Apps", 0x007aff,
+                                &lv_font_montserrat_14);
+    lv_obj_center(show_label);
+
+    lv_obj_t *list = lv_obj_create(s_screen);
+    lv_obj_set_size(list, 240, 312);
+    lv_obj_set_pos(list, 0, 112);
+    lv_obj_set_style_bg_color(list, col(0xf2f2f7), 0);
+    lv_obj_set_style_bg_opa(list, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+    lv_obj_set_style_pad_all(list, 0, 0);
+    lv_obj_set_style_pad_row(list, 1, 0);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    if (!v->count) {
+        lv_obj_t *empty = text(list, "No installed apps found", 0x8e8e93,
+                               &lv_font_montserrat_16);
+        lv_obj_align(empty, LV_ALIGN_TOP_MID, 0, 32);
+        return;
+    }
+    int32_t row_y = 0;
+    for (uint32_t i = 0; i < v->count; ++i) {
+        lv_obj_t *row = lv_button_create(list);
+        lv_point_t text_size;
+        lv_text_get_size(&text_size, v->items[i].name, &lv_font_montserrat_16,
+                         0, 0, 164, LV_TEXT_FLAG_BREAK_ALL);
+        int32_t name_h = text_size.y < 18 ? 18 : text_size.y;
+        if (name_h > 36) name_h = 36;
+        int32_t row_h = name_h + 30;
+        lv_obj_set_size(row, 240, row_h);
+        lv_obj_set_pos(row, 0, row_y);
+        row_y += row_h + 1;
+        lv_obj_set_style_radius(row, 0, 0);
+        lv_obj_set_style_bg_color(row, col(v->items[i].hidden ? 0xe5e5ea : 0xffffff), 0);
+        lv_obj_set_style_bg_color(row, col(0xd1d1d6), LV_STATE_PRESSED);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_set_style_shadow_width(row, 0, 0);
+        lv_obj_add_event_cb(row, on_visibility_toggle, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        lv_obj_t *name = text(row, v->items[i].name,
+                              v->items[i].hidden ? 0x8e8e93 : 0x1c1c1e,
+                              &lv_font_montserrat_16);
+        lv_label_set_long_mode(name, LV_LABEL_LONG_WRAP);
+        lv_label_set_max_lines(name, 2);
+        lv_obj_set_size(name, 164, name_h);
+        lv_obj_align(name, LV_ALIGN_LEFT_MID, 12, 0);
+        lv_obj_t *sw = lv_switch_create(row);
+        lv_obj_set_size(sw, 44, 26);
+        lv_obj_align(sw, LV_ALIGN_RIGHT_MID, -12, 0);
+        lv_obj_clear_flag(sw, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(sw, col(0xE5E5EA), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_radius(sw, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(sw, LV_OPA_TRANSP, LV_PART_INDICATOR);
+        lv_obj_set_style_bg_color(sw, col(0x34c759), LV_PART_INDICATOR | LV_STATE_CHECKED);
+        lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, LV_PART_INDICATOR | LV_STATE_CHECKED);
+        lv_obj_set_style_radius(sw, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+        lv_obj_set_style_bg_color(sw, col(0xffffff), LV_PART_KNOB);
+        lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, LV_PART_KNOB);
+        lv_obj_set_style_radius(sw, LV_RADIUS_CIRCLE, LV_PART_KNOB);
+        lv_obj_set_style_pad_all(sw, -4, LV_PART_KNOB);
+        lv_obj_set_style_shadow_width(sw, 2, LV_PART_KNOB);
+        lv_obj_set_style_shadow_opa(sw, LV_OPA_20, LV_PART_KNOB);
+        if (!v->items[i].hidden) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    }
+}
+
+bool themer_visibility_open(lv_obj_t *screen, void (*return_home)(void))
+{
+    icon_space_t *space = screen ? (icon_space_t *)themer_block_resize(sizeof(*space), 0) : NULL;
+    if (!space) return false;
+    prefetch_cancel();
+    s_prefetch_page = -1; s_prefetch_wanted = -1;
+    s_space = space;
+    s_screen = screen; s_return_home = return_home; s_visibility_mode = true;
+    s_notice[0] = '\0'; s_batch_picker = false;
+    visibility_load();
+    scan_apps();
+    visibility_collect();
+    show_visibility_screen();
+    return true;
+}
+
 /* False when there is not enough memory; the screen is untouched then */
 bool themer_icons_open(lv_obj_t *screen, void (*return_home)(void))
 {
     icon_space_t *space = screen ? (icon_space_t *)themer_block_resize(sizeof(*space), 0) : NULL;
     if (!space) return false;
+    prefetch_cancel();
+    s_prefetch_page = -1; s_prefetch_wanted = -1;
     s_space = space;
     s_screen = screen; s_return_home = return_home; s_page = 0;
+    s_visibility_mode = false;
     if (s_gesture_screen != screen) {
         lv_obj_add_event_cb(s_screen, on_page_swipe, LV_EVENT_GESTURE, NULL);
         s_gesture_screen = screen;

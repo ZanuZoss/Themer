@@ -1,7 +1,7 @@
 # The Home Screen add-on that Themer appends to /Library/resident.hbapp. "make" also refreshes
 # ../home_order_extension.h, the copy built into the app.
 APP_NAME := home_order
-SRCS     := home_order.c home_layout.c app_cleanup.c
+SRCS     := home_order.c home_layout.c
 RELOC    := 1
 SDK_DIR  := ../../build-support/sdk
 REPO_DIR := ../../build-support

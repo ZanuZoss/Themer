@@ -1,4 +1,4 @@
-/* home_order.c: keeps the Home Screen arrangement across restarts, and cleans up after removed apps.
+/* home_order.c: keeps the Home Screen arrangement across restarts.
  *
  * The iPod stores the arrangement itself, in /iPod_Control/Device/IconState.plist. At startup it reads that file
  * before NanoApps has added its apps, forgets the apps it does not know yet, and then saves the file again for every
@@ -11,17 +11,19 @@
  * With NanoApps' Layouts and a startup default chosen there, that default is restored as before; moving an app
  * afterwards clears it (the saved layout itself stays), so that the last thing the user did is what counts. */
 #include "home_layout.h"
-#include "app_cleanup.h"
 #include "hb_sdk.h"
 #include "hb_heap.h"
 #include "hb_app_bundle.h"
 #include "hb_silver_res.h"
+#include <string.h>
 
 #define STATE_PATH      "/iPod_Control/Device/IconState.plist"
 #define SAVED_PATH      "/Data/Themer/Settings/home_order.plist"
 #define SAVED_COPY      "/Data/Themer/Settings/home_order.bak"  /* in case the power goes while SAVED_PATH is written */
 #define LAYOUTS_DEFAULT "/Data/HomeSnapshots/default.txt"
 #define LAYOUTS_REQUEST "/Data/HomeSnapshots/restore-request.txt"
+#define HIDDEN_PATH     "/Data/Themer/Settings/hidden_apps.txt"
+#define HIDDEN_MAX      (4u * 1024u)
 #define FILE_MAX        (64u * 1024u)
 
 /* The Home Screen's model class (firmware 1.1.2). */
@@ -53,7 +55,7 @@ int home_order_register(const void *pack, void *(*alloc)(uint32_t), void (*trace
 /* How the installer finds this add-on in a resident, and connects it: `next` is the call it takes the place of. */
 #define STR2(x) #x
 #define STR(x)  STR2(x)
-#define HOME_ORDER_VERSION 1
+#define HOME_ORDER_VERSION 2
 __asm__(
     ".pushsection .data.record,\"aw\"\n"
     ".balign 4\n"
@@ -76,6 +78,24 @@ static uint8_t s_mode, s_busy;
 static model_fn s_next_save;
 static const uint8_t *s_pack;
 static uint32_t s_saved_sum;
+static char s_hidden[HIDDEN_MAX];
+static uint32_t s_hidden_len;
+
+/* hidden_apps.txt has one "sbid|display name" per line. */
+static int hidden_id(const char *id, uint32_t length)
+{
+    uint32_t at = 0;
+    while (at < s_hidden_len) {
+        uint32_t end = at, next;
+        while (end < s_hidden_len && s_hidden[end] != '|' && s_hidden[end] != '\n' && s_hidden[end] != '\r') ++end;
+        if (end - at == length && memcmp(s_hidden + at, id, length) == 0) return 1;
+        next = end;
+        while (next < s_hidden_len && s_hidden[next] != '\n') ++next;
+        while (next < s_hidden_len && (s_hidden[next] == '\n' || s_hidden[next] == '\r')) ++next;
+        at = next;
+    }
+    return 0;
+}
 
 static uint32_t checksum(const file_t *f)
 {
@@ -134,7 +154,7 @@ static int known(void *model, const char *id, uint32_t length)
     char text[HOME_MAX_ID + 1u];
     uint32_t object[8] = {0}, extra = 0, i;
     int found;
-    if (!length || length > HOME_MAX_ID) return 0;
+    if (!length || length > HOME_MAX_ID || hidden_id(id, length)) return 0;
     for (i = 0; i < length; i++) text[i] = id[i];
     text[length] = 0;
     found = ((int (*)(void *, void *))STOCK_LOOKUP)(model, STRING_INIT(object, text, &extra)) != 0;
@@ -230,12 +250,15 @@ int home_order_register(const void *pack, void *(*alloc)(uint32_t), void (*trace
     static uint8_t s_ran;
     file_t saved = {0}, now = {0};
     uint8_t *model;
-    int count, layouts, restored = 0, cleaned;
+    int count, layouts, restored = 0;
 
     if (s_ran || !to_os || !pack || !install(model = GET_MODEL()))
         return home_order_record.next(pack, alloc, trace, apps, max, screen, node, to_os, files);
     s_ran = 1;
     s_pack = pack;
+    s_hidden_len = hb_fs_size(HIDDEN_PATH);
+    if (s_hidden_len >= sizeof(s_hidden) ||
+        hb_fs_read(HIDDEN_PATH, s_hidden, s_hidden_len) != s_hidden_len) s_hidden_len = 0;
     layouts = s_next_save != SAVE_STATE;    /* the resident has Layouts' restore service */
     (void)take(&now, STATE_PATH);
     if (!take(&saved, SAVED_PATH)) (void)take(&saved, SAVED_COPY);
@@ -263,10 +286,7 @@ int home_order_register(const void *pack, void *(*alloc)(uint32_t), void (*trace
     }
     drop(&now);
     drop(&saved);
-    s_busy = 1;
-    cleaned = app_cleanup_run(app_id, 0);
-    s_busy = 0;
-    if (trace) trace("HOMEORD ", (uint32_t)s_mode << 8 | (uint32_t)restored, (uint32_t)cleaned);
+    if (trace) trace("HOMEORD ", (uint32_t)s_mode << 8 | (uint32_t)restored, 0u);
     return count;
 }
 

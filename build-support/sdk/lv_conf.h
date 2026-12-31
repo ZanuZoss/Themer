@@ -484,7 +484,7 @@
     #undef LV_USE_SPINNER
     #define LV_USE_SPINNER 0
     #undef LV_USE_SWITCH
-    #define LV_USE_SWITCH 0
+    #define LV_USE_SWITCH 1
     #undef LV_USE_TABLE
     #define LV_USE_TABLE 0
     #undef LV_USE_TABVIEW

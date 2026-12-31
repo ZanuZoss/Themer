@@ -1,5 +1,5 @@
 /* Themer
- * Version 5.1
+ * Version 6
  *
  * Custom themes for iPod nano
  *
@@ -24,6 +24,7 @@ extern const lv_image_dsc_t themer_zanuzoss_text;
 extern const lv_font_t lv_font_montserrat_12;
 extern void themer_v4_ensure_resident(void);
 extern bool themer_icons_open(lv_obj_t *screen, void (*return_home)(void));
+extern bool themer_visibility_open(lv_obj_t *screen, void (*return_home)(void));
 
 #define WALLPAPER_DIR       "/Data/Themer/Wallpapers"
 #define SETTINGS_DIR        "/Data/Themer/Settings"
@@ -31,6 +32,8 @@ extern bool themer_icons_open(lv_obj_t *screen, void (*return_home)(void));
 #define FOLDER_FILE         SETTINGS_DIR "/folder.txt"
 #define FIT_FILE            SETTINGS_DIR "/fit.txt"
 #define PERSISTED_BMH_FILE  "/Data/Themer/applied.bmh"
+#define CREDITS_FILE        "/Apps/Themer.nanoapp/credits.txt"
+#define CREDITS_MAX         4096u
 #define DEFAULT_DEVCOLOR_FILE SETTINGS_DIR "/device_default_color.txt"
 #define DEVCOLOR_FILE       "/Library/devcolor"
 #define MAX_WALLPAPERS      32
@@ -421,7 +424,11 @@ static void restore_folder(void)
 static void scan_wallpapers(void)
 {
     s_count = 0;
-    s_thumb_bytes = 0;      /* show_wallpaper_list makes new ones */
+    /* Drop the previous folder's thumbnails before replacing them.  The
+     * list makes a new block below, but an empty folder makes no block:
+     * without this free its bytes stayed in HB_APP_AUX_BLOCK with no owner. */
+    if (s_thumb_bytes || s_thumb_pixels) themer_block_free();
+    s_thumb_bytes = 0;
     s_thumb_pixels = NULL;
     memset(s_thumb_ready, 0, sizeof(s_thumb_ready));
     hb_fs_mkdir("/Data/Themer");
@@ -811,14 +818,14 @@ static enum image_load_result load_bmp(const char *path, uint32_t file_size,
     if (!canvas_open(out_w, out_h, thumb)) return IMAGE_LOAD_NO_MEMORY;
     state.line = (uint8_t *)hb_os_alloc(state.stride + BMP_PIECE_BYTES);
     if (!state.line) return IMAGE_LOAD_NO_MEMORY;
-    hb_fs_read_pieces(path, state.line + state.stride, BMP_PIECE_BYTES, bmp_piece, &state);
+    bool read_ok = hb_fs_read_pieces(path, state.line + state.stride,
+                                     BMP_PIECE_BYTES, bmp_piece, &state);
     hb_os_free(state.line);
-    return state.row == height ? IMAGE_LOAD_OK : IMAGE_LOAD_UNSUPPORTED;
+    return read_ok && state.row == height ? IMAGE_LOAD_OK : IMAGE_LOAD_UNSUPPORTED;
 }
 
 /* JPEG. An upright picture goes to the resizer row by row. A photo that the camera marked as turned or mirrored
- * is first put the right way up in memory, at the reduced size it was decoded at */
-#define JPEG_HEAD_BYTES (256u * 1024u)     /* holds everything before the picture's size */
+ * is first put the right way up in memory, at the reduced size it was decoded at. */
 
 typedef struct {
     resize_state_t resize;
@@ -861,14 +868,25 @@ static void jpeg_row(void *context, const uint8_t *rgba, uint32_t y)
 static enum image_load_result load_jpg(const char *path, uint32_t file_size, bool thumb)
 {
     themer_jpg_info_t info;
-    uint32_t head_size = LV_MIN(file_size, JPEG_HEAD_BYTES);
-    uint8_t *file = (uint8_t *)hb_os_alloc(head_size);
+    uint8_t *file = (uint8_t *)hb_os_alloc(file_size);
     if (!file) return IMAGE_LOAD_NO_MEMORY;
-    bool known = hb_fs_read(path, file, head_size) == head_size &&
-                 themer_jpg_info(file, head_size, &info) == THEMER_JPG_OK;
-    hb_os_free(file);       /* the canvas stays, so it goes first */
-    if (!known) return IMAGE_LOAD_UNSUPPORTED;
-    if ((uint64_t)info.w * info.h > MAX_SOURCE_PIXELS) return IMAGE_LOAD_TOO_LARGE;
+    if (hb_fs_read_chunked(path, file, file_size) != file_size) {
+        hb_os_free(file);
+        return IMAGE_LOAD_UNSUPPORTED;
+    }
+    int info_rc = themer_jpg_info(file, file_size, &info);
+    if (info_rc == THEMER_JPG_NO_MEMORY) {
+        hb_os_free(file);
+        return IMAGE_LOAD_TOO_LARGE;
+    }
+    if (info_rc != THEMER_JPG_OK) {
+        hb_os_free(file);
+        return IMAGE_LOAD_UNSUPPORTED;
+    }
+    if ((uint64_t)info.w * info.h > MAX_SOURCE_PIXELS) {
+        hb_os_free(file);
+        return IMAGE_LOAD_TOO_LARGE;
+    }
 
     bool sideways = info.orient >= 5;
     uint32_t full_w = sideways ? info.h : info.w, full_h = sideways ? info.w : info.h;
@@ -887,22 +905,19 @@ static enum image_load_result load_jpg(const char *path, uint32_t file_size, boo
     uint32_t shown_w = sideways ? state.h : state.w, shown_h = sideways ? state.w : state.h;
     resize_begin(&state.resize, shown_w, shown_h, &out_w, &out_h);
     state.resize.bmp_pixel = state.orient == 1 ? 4u : 3u;
-    if (!canvas_open(out_w, out_h, thumb)) return IMAGE_LOAD_NO_MEMORY;
+    if (!canvas_open(out_w, out_h, thumb)) {
+        hb_os_free(file);
+        return IMAGE_LOAD_NO_MEMORY;
+    }
 
     enum image_load_result result = IMAGE_LOAD_NO_MEMORY;
     state.turned = state.line = NULL;
-    file = (uint8_t *)hb_os_alloc(file_size);
-    if (!file) return IMAGE_LOAD_NO_MEMORY;
     if (state.orient == 1) {
         state.line = (uint8_t *)hb_os_alloc(state.w * 4u);
         if (!state.line) goto done;
     } else {
         state.turned = (uint8_t *)hb_os_alloc((size_t)shown_w * shown_h * 3u);
         if (!state.turned) goto done;
-    }
-    if (hb_fs_read_chunked(path, file, file_size) != file_size) {
-        result = IMAGE_LOAD_UNSUPPORTED;
-        goto done;
     }
     int status = themer_jpg_decode(file, file_size, n, jpeg_row, &state);
     result = status == THEMER_JPG_OK ? IMAGE_LOAD_OK :
@@ -1365,8 +1380,8 @@ static lv_obj_t *make_text(lv_obj_t *parent, const char *value, uint32_t color,
     return label;
 }
 
-static void make_header(lv_obj_t *screen, const char *title, bool back,
-                        lv_event_cb_t back_cb)
+static lv_obj_t *make_header(lv_obj_t *screen, const char *title, bool back,
+                            lv_event_cb_t back_cb)
 {
     lv_obj_t *bar = lv_obj_create(screen);
     lv_obj_set_size(bar, 240, 48);
@@ -1405,17 +1420,46 @@ static void make_header(lv_obj_t *screen, const char *title, bool back,
     lv_obj_set_style_bg_color(line, c(0xD1D1D6), 0);
     lv_obj_set_style_border_width(line, 0, 0);
     lv_obj_clear_flag(line, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    return name;
+}
+
+static lv_obj_t *make_menu_button(lv_obj_t *parent, const char *symbol,
+                                  const char *text, int y, lv_event_cb_t callback)
+{
+    lv_obj_t *button = lv_button_create(parent);
+    lv_obj_set_size(button, 216, 46);
+    lv_obj_align(button, LV_ALIGN_TOP_MID, 0, y);
+    style_button(button, false);
+    lv_obj_add_event_cb(button, callback, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *icon = make_text(button, symbol, 0x007AFF, &lv_font_montserrat_20);
+    lv_obj_set_size(icon, 24, 24);
+    lv_obj_set_style_text_align(icon, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(icon, LV_ALIGN_LEFT_MID, 4, 0);
+    lv_obj_t *label = make_text(button, text, 0x007AFF, &lv_font_montserrat_16);
+    lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_t *chevron = make_text(button, LV_SYMBOL_RIGHT, 0x8E8E93,
+                                  &lv_font_montserrat_14);
+    lv_obj_align(chevron, LV_ALIGN_RIGHT_MID, -4, 0);
+    return button;
 }
 
 static void show_home(void);
 static void show_wallpaper_list(void);
 static void show_wallpaper_preview(void);
 static void show_color_picker(void);
+static void show_credits(void);
 static void save_current_folder(void);
 
 static void on_home_icons(lv_event_t *event)
 {
     if (themer_icons_open(s_root_screen, show_home)) return;
+    lv_obj_t *label = lv_obj_get_child(lv_event_get_current_target_obj(event), 1);
+    lv_label_set_text(label, "Not enough memory");
+}
+
+static void on_home_visibility(lv_event_t *event)
+{
+    if (themer_visibility_open(s_root_screen, show_home)) return;
     lv_obj_t *label = lv_obj_get_child(lv_event_get_current_target_obj(event), 1);
     lv_label_set_text(label, "Not enough memory");
 }
@@ -1437,6 +1481,12 @@ static void on_home_colors(lv_event_t *event)
     (void)event;
     (void)ensure_default_device_color();
     show_color_picker();
+}
+
+static void on_home_credits(lv_event_t *event)
+{
+    (void)event;
+    show_credits();
 }
 
 static void on_device_color_row(lv_event_t *event)
@@ -1722,66 +1772,23 @@ static void show_home(void)
     lv_obj_set_style_bg_opa(s_root_screen, LV_OPA_COVER, 0);
     make_header(s_root_screen, "Themer", false, NULL);
 
-    lv_obj_t *button = lv_button_create(s_root_screen);
-    lv_obj_set_size(button, 216, 58);
-    lv_obj_align(button, LV_ALIGN_CENTER, 0, -116);
-    style_button(button, false);
-    lv_obj_add_event_cb(button, on_home_wallpapers, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *icon = make_text(button, LV_SYMBOL_IMAGE, 0x007AFF, &lv_font_montserrat_20);
-    lv_obj_set_size(icon, 24, 24);
-    lv_obj_set_style_text_align(icon, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(icon, LV_ALIGN_LEFT_MID, 4, 0);
-    lv_obj_t *label = make_text(button, "Wallpapers", 0x007AFF, &lv_font_montserrat_16);
-    lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_t *chevron = make_text(button, LV_SYMBOL_RIGHT, 0x8E8E93, &lv_font_montserrat_14);
-    lv_obj_align(chevron, LV_ALIGN_RIGHT_MID, -4, 0);
+    make_menu_button(s_root_screen, LV_SYMBOL_IMAGE, "Wallpapers", 52,
+                     on_home_wallpapers);
+    make_menu_button(s_root_screen, LV_SYMBOL_LIST, "App Icons", 102,
+                     on_home_icons);
+    make_menu_button(s_root_screen, LV_SYMBOL_TINT, "System Color", 152,
+                     on_home_colors);
+    make_menu_button(s_root_screen, LV_SYMBOL_EYE_CLOSE, "Hide Apps", 202,
+                     on_home_visibility);
+    make_menu_button(s_root_screen, LV_SYMBOL_ENVELOPE, "Credits", 252,
+                     on_home_credits);
 
-    lv_obj_t *color_button = lv_button_create(s_root_screen);
-    lv_obj_set_size(color_button, 216, 58);
-    lv_obj_align(color_button, LV_ALIGN_CENTER, 0, 76);
-    style_button(color_button, false);
-    lv_obj_add_event_cb(color_button, on_home_colors, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *color_icon = make_text(color_button, LV_SYMBOL_TINT, 0x007AFF,
-                                     &lv_font_montserrat_20);
-    lv_obj_set_size(color_icon, 24, 24);
-    lv_obj_set_style_text_align(color_icon, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(color_icon, LV_ALIGN_LEFT_MID, 4, 0);
-    lv_obj_t *color_label = make_text(color_button, "System Color", 0x007AFF,
-                                      &lv_font_montserrat_16);
-    lv_obj_align(color_label, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_t *color_chevron = make_text(color_button, LV_SYMBOL_RIGHT, 0x8E8E93,
-                                        &lv_font_montserrat_14);
-    lv_obj_align(color_chevron, LV_ALIGN_RIGHT_MID, -4, 0);
-
-    lv_obj_t *icons_button = lv_button_create(s_root_screen);
-    lv_obj_set_size(icons_button, 216, 58);
-    lv_obj_align(icons_button, LV_ALIGN_CENTER, 0, -20);
-    style_button(icons_button, false);
-    lv_obj_add_event_cb(icons_button, on_home_icons, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *icons_icon = make_text(icons_button, LV_SYMBOL_LIST, 0x007AFF,
-                                     &lv_font_montserrat_20);
-    lv_obj_set_size(icons_icon, 24, 24);
-    lv_obj_set_style_text_align(icons_icon, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(icons_icon, LV_ALIGN_LEFT_MID, 4, 0);
-    lv_obj_t *icons_label = make_text(icons_button, "App Icons", 0x007AFF,
-                                     &lv_font_montserrat_16);
-    lv_obj_align(icons_label, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_t *icons_chevron = make_text(icons_button, LV_SYMBOL_RIGHT, 0x8E8E93,
-                                        &lv_font_montserrat_14);
-    lv_obj_align(icons_chevron, LV_ALIGN_RIGHT_MID, -4, 0);
-
-    lv_obj_t *version = make_text(s_root_screen, "Version 5.1", 0x636366,
+    lv_obj_t *version = make_text(s_root_screen, "Version 6", 0x636366,
                                   &lv_font_montserrat_14);
     lv_obj_set_width(version, 240);
     lv_obj_set_style_text_align(version, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(version, LV_ALIGN_TOP_MID, 0, 338);
     lv_obj_t *brand_icon = lv_image_create(s_root_screen);
-    /* If you're planning to contribute to this project,
-     * as for now there's no way to credit other contributors
-     * I need to add a credit section right here for other people
-     * instead of only using my logo
-     *
-     * or if you want to, you can create the credit section here by itself :) */
     lv_image_set_src(brand_icon, &themer_zanuzoss_icon);
     lv_obj_set_size(brand_icon, 38, 38);
     lv_obj_set_pos(brand_icon, 30, 368);
@@ -1790,6 +1797,61 @@ static void show_home(void)
     lv_image_set_src(brand_text, &themer_zanuzoss_text);
     lv_obj_set_size(brand_text, 132, 24);
     lv_obj_set_pos(brand_text, 78, 375);
+}
+
+static void show_credits(void)
+{
+    lv_obj_clean(s_root_screen);
+    s_message = NULL;
+    s_apply_button = NULL;
+    s_preview_ready = false;
+    s_in_preview = false;
+    lv_obj_set_style_bg_color(s_root_screen, c(0xF2F2F7), 0);
+    lv_obj_set_style_bg_opa(s_root_screen, LV_OPA_COVER, 0);
+    lv_obj_t *title = make_header(s_root_screen, "Credits", true, on_back_home);
+    /* The regular back-header leaves room on the left for the arrow.  This
+     * title is short enough to sit at the true centre of the screen. */
+    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(title, LV_ALIGN_CENTER, 0, 0);
+
+    lv_obj_t *intro = make_text(s_root_screen, "Other Themer contributors",
+                                0x636366, &lv_font_montserrat_14);
+    lv_obj_set_width(intro, 224);
+    lv_obj_set_style_text_align(intro, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(intro, LV_ALIGN_TOP_MID, 0, 54);
+
+    lv_obj_t *card = lv_obj_create(s_root_screen);
+    lv_obj_set_size(card, 224, 294);
+    lv_obj_set_pos(card, 8, 76);
+    lv_obj_set_style_bg_color(card, c(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(card, 10, 0);
+    lv_obj_set_style_border_width(card, 0, 0);
+    lv_obj_set_style_pad_all(card, 10, 0);
+    lv_obj_set_scroll_dir(card, LV_DIR_VER);
+
+    char *credits = hb_os_alloc(CREDITS_MAX);
+    uint32_t n = credits ? hb_fs_read(CREDITS_FILE, credits, CREDITS_MAX - 1u) : 0u;
+    if (credits && n) {
+        credits[n] = '\0';
+        lv_obj_t *people = make_text(card, credits, 0x1C1C1E,
+                                     &lv_font_montserrat_14);
+        lv_obj_set_width(people, 204);
+        lv_label_set_long_mode(people, LV_LABEL_LONG_WRAP);
+    } else {
+        lv_obj_t *missing = make_text(card, "Credits are not available.", 0x636366,
+                                      &lv_font_montserrat_14);
+        lv_obj_set_width(missing, 204);
+        lv_label_set_long_mode(missing, LV_LABEL_LONG_WRAP);
+    }
+    hb_os_free(credits);
+
+    lv_obj_t *help = make_text(s_root_screen,
+        "Help make Themer better on GitHub:\ngithub.com/ZanuZoss/Themer",
+        0x636366, &lv_font_montserrat_12);
+    lv_obj_set_width(help, 224);
+    lv_obj_set_style_text_align(help, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(help, LV_ALIGN_BOTTOM_MID, 0, -8);
 }
 
 static void show_color_picker(void)

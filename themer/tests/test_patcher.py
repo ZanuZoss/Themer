@@ -117,7 +117,7 @@ def word(image, at):
 
 
 def chain(data):
-    """What the registration call goes through: ["themer", "home v1", original offset]."""
+    """What the registration call goes through: ["themer", "home v2", original offset]."""
     p = parse(data)
     image, relocs, steps = p["image"], set(p["relocs"]), []
     to = bl_target(image, find_call(image))
@@ -140,18 +140,19 @@ def chain(data):
 class PatcherTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.lib = cls.build(1)
-        cls.newer = cls.build(2)
+        cls.lib = cls.build(2)
+        cls.newer = cls.build(3)
 
     @classmethod
     def build(cls, version):
         folder = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         header = (THEMER / "home_order_extension.h").read_text()
-        if version != 1:
+        current = int(re.search(r"HOME_ORDER_VERSION (\d+)u", header)[1])
+        if version != current:
             values = [int(x, 16) for x in re.findall(r"0x[0-9a-f]{2}(?=,)", header)]
             values[24 + int(re.search(r"RECORD_OFFSET (\w+)u", header)[1], 16) + 24] = version
             header = re.sub(r"\{.*\}", "{" + ",".join(map(str, values)) + "}", header, flags=re.S)
-            header = header.replace("HOME_ORDER_VERSION 1u", f"HOME_ORDER_VERSION {version}u")
+            header = re.sub(r"HOME_ORDER_VERSION \d+u", f"HOME_ORDER_VERSION {version}u", header)
         (folder / "home_order_extension.h").write_text(header)
         for name in ("themer_v4_patcher.c", "resident_extension.h"):
             (folder / name).write_bytes((THEMER / name).read_bytes())
@@ -193,7 +194,7 @@ class PatcherTests(unittest.TestCase):
         result, new = self.patch(old)
         self.assertEqual(result, INSTALLED)
         self.check_added(old, new)
-        self.assertEqual(chain(new), ["themer", "home v1", REGISTER])
+        self.assertEqual(chain(new), ["themer", "home v2", REGISTER])
         self.assertEqual(self.backup, [old, b""])
         self.assertEqual(self.patch(new), (PRESENT, new))
 
@@ -210,7 +211,7 @@ class PatcherTests(unittest.TestCase):
         old = self.v10(made_up())
         self.assertEqual(chain(old), ["themer", REGISTER])
         result, new = self.patch(old)
-        self.assertEqual((result, chain(new)), (INSTALLED, ["themer", "home v1", REGISTER]))
+        self.assertEqual((result, chain(new)), (INSTALLED, ["themer", "home v2", REGISTER]))
         self.check_added(old, new)
         self.assertEqual(parse(new)["image"].count(V10), 1)
         self.assertEqual(self.backup, [b"", old])
@@ -220,7 +221,7 @@ class PatcherTests(unittest.TestCase):
         p = parse(made_up())
         old = seal(p["image"][:-16] + b"WPBOOT  " + bytes(8), p["span"], p["entry"], list(p["relocs"]))
         result, new = self.patch(old)
-        self.assertEqual((result, chain(new)), (INSTALLED, ["home v1", REGISTER]))
+        self.assertEqual((result, chain(new)), (INSTALLED, ["home v2", REGISTER]))
         self.assertEqual(self.patch(new), (PRESENT, new))
 
     def test_update_replaces_the_installed_version(self):
@@ -229,7 +230,7 @@ class PatcherTests(unittest.TestCase):
         for old, before in ((made_up(), ["themer"]), (own, [])):
             _, first = self.patch(old)
             result, new = self.patch(first, self.newer)
-            self.assertEqual((result, chain(new)), (INSTALLED, before + ["home v2", REGISTER]))
+            self.assertEqual((result, chain(new)), (INSTALLED, before + ["home v3", REGISTER]))
             self.check_added(first, new)
             self.assertEqual(self.patch(new, self.newer), (PRESENT, new))
             self.assertEqual(self.patch(new), (PRESENT, new))      # an older Themer leaves it
@@ -250,9 +251,12 @@ class PatcherTests(unittest.TestCase):
                 old = Path(path).read_bytes()
                 before = chain(old)
                 result, new = self.patch(old)
-                want = before[:-1] or ([] if b"WPBOOT  " in old else ["themer"])
+                if len(before) >= 3 and before[-2].startswith("home v"):
+                    want = before[:-2]             # this add-on is replaced in place
+                else:
+                    want = before[:-1] or ([] if b"WPBOOT  " in old else ["themer"])
                 self.assertEqual(result, INSTALLED)
-                self.assertEqual(chain(new), want + ["home v1", before[-1]])
+                self.assertEqual(chain(new), want + ["home v2", before[-1]])
                 self.check_added(old, new)
                 self.assertEqual(self.patch(new), (PRESENT, new))
                 print(f"\n{path}: {before} -> {chain(new)}, {len(old)} -> {len(new)} bytes, span {parse(old)['span']} -> {parse(new)['span']}", end="")

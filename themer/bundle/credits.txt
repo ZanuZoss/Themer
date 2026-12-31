@@ -1,0 +1,8 @@
+Audrey Dawson (@devaudrey)
+Memory, preview images and Home Screen order
+
+rob7800
+JPEG decoder, wallpapers and icons
+
+Everyone listed here helped make Themer.
+Add your name in a pull request on GitHub.

@@ -12,7 +12,16 @@ Suggested credit: **Based on Themer by [@ZanuZoss](https://zanuzoss.website/).**
 
 ## Other contributors
 
-- **[@devaudrey](https://github.com/devaudrey)** - Home Screen arrangement and cleanup of deleted apps, lower memory use (version 5.1).
+Additional contributors can be listed here as they contribute.
+
+- **Audrey Dawson** — the memory refactor and separated preview assets from
+  [Themer PR #2](https://github.com/ZanuZoss/Themer/pull/2), adapted for V6.
+- **rob7800** — the JPEG decoder and wallpaper integration from
+  [Themer PR #3](https://github.com/ZanuZoss/Themer/pull/3), adapted for V6.
+
+To add yourself to the in-app Credits screen, add your name and contribution
+to `themer/bundle/credits.txt` in the same pull request. Do not add the original
+creator there; the main-menu branding credits them.
 
 ## Third-party material
 

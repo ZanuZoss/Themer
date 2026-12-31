@@ -80,6 +80,7 @@ int themer_jpg_info(const uint8_t *f, uint32_t len, themer_jpg_info_t *out)
 {
     if (len < 4 || f[0] != 0xff || f[1] != 0xd8) return THEMER_JPG_BAD;
     uint32_t pos = 2;
+    int found = 0;
     out->orient = 1;
     for (;;) {
         int m = next_marker(f, len, &pos);
@@ -93,9 +94,13 @@ int themer_jpg_info(const uint8_t *f, uint32_t len, themer_jpg_info_t *out)
             out->w = be16(f + pos + 5);
             if (!out->w || !out->h) return THEMER_JPG_BAD;
             if (out->w > 8192 || out->h > 8192) return THEMER_JPG_NO_MEMORY;
-            return THEMER_JPG_OK;
+            if (found) return THEMER_JPG_BAD;
+            found = 1;
         }
         if (m >= 0xc3 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc) return THEMER_JPG_UNSUPPORTED;
+        /* EXIF can legally follow the frame header. Keep looking until the
+         * compressed data starts; only then are the headers complete. */
+        if (m == 0xda) return found ? THEMER_JPG_OK : THEMER_JPG_BAD;
         pos += n;
     }
 }
@@ -442,10 +447,12 @@ int themer_jpg_decode(const uint8_t *f, uint32_t len, int n,
 
     uint32_t pos = 2;
     int scans = 0;
+    int eoi = 0;
     rc = THEMER_JPG_OK;
     while (rc == THEMER_JPG_OK) {
         int m = next_marker(f, len, &pos);
-        if (m < 0 || m == 0xd9) break;
+        if (m < 0) break;
+        if (m == 0xd9) { eoi = 1; break; }
         if (pos + 2 > len) break;
         uint32_t sl = be16(f + pos);
         if (sl < 2 || sl > len - pos) break;            /* cut short: show what there is */
@@ -478,7 +485,7 @@ int themer_jpg_decode(const uint8_t *f, uint32_t len, int n,
             pos = j->pos;
         }
     }
-    if (rc == THEMER_JPG_OK && (!j->ncomp || !scans)) rc = THEMER_JPG_BAD;
+    if (rc == THEMER_JPG_OK && (!j->ncomp || !scans || !eoi)) rc = THEMER_JPG_BAD;
     if (rc == THEMER_JPG_OK) {
         uint32_t outw = (j->w * (uint32_t)n + 7) / 8;
         int16_t *tab = (int16_t *)hb_os_alloc(64 * 2);

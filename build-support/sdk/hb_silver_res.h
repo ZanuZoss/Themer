@@ -71,6 +71,8 @@ void hb_silver_resdb_unpublish(void *node_storage);
 void hb_silver_home_add_item(const char *sbid, int label_id, int image_id);
 /* Stock hide-item operation; updates page positions and posts model notices. */
 void hb_silver_home_hide_item(const char *sbid);
+/* The matching show operation for an existing hidden Home Screen item. */
+void hb_silver_home_show_item(const char *sbid);
 
 /*
  * Rebuild every springboard page cell from the model. Call ONCE after a batch of

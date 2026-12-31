@@ -12,10 +12,13 @@ from app_emulator import (CACHE, DEVICE, FB, FIRST, H, ICON, TABLE, TURNED_JPEG,
 THEMER = Path(__file__).resolve().parents[1]
 APP, ELF = (THEMER / "build" / n for n in ("themer.hbapp", "themer.reloc.elf"))
 PREVIEWS = {"/Apps/Themer.nanoapp/Previews/" + p.name: p.read_bytes() for p in (THEMER / "bundle/Previews").iterdir()}
+BUNDLE = {"/Apps/Themer.nanoapp/" + p.relative_to(THEMER / "bundle").as_posix(): p.read_bytes()
+          for p in (THEMER / "bundle").rglob("*") if p.is_file()}
 WALLS, ICONS = "/Data/Themer/Wallpapers/", "/Data/Themer/Icons/"
 APPLIED = "/Data/Themer/applied.bmh"
 KB = 1024
-WALLPAPERS, APP_ICONS, COLORS, BACK = (120, 100), (120, 196), (120, 292), (30, 24)
+WALLPAPERS, APP_ICONS, COLORS, CREDITS, HIDE_APPS, BACK = \
+    (120, 75), (120, 125), (120, 175), (120, 275), (120, 225), (30, 24)
 CANCEL, APPLY, PACKS, RESET = (60, 407), (180, 407), (120, 18), (120, 76)
 row = lambda i: (150, 139 + 63 * i)             # wallpaper list
 pick = lambda i: (150, 135 + 55 * i)            # icon list
@@ -54,7 +57,7 @@ def refuse_nth(job):
 class AppTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app, cls.disk = APP.read_bytes(), {**disk(), **PREVIEWS}
+        cls.app, cls.disk = APP.read_bytes(), {**disk(), **BUNDLE}
 
     def start(self, files=None, **k):
         return ThemerApp(self.app, dict(self.disk) if files is None else files, elf=ELF, **k)
@@ -89,12 +92,14 @@ class AppTests(unittest.TestCase):
         self.go(m, BACK)
         self.assertEqual(m.heap_now(), image)
         self.go(m, APP_ICONS)
-        self.assertLess(m.heap_now() - image, 270 * KB)
+        # The icon screen keeps one pre-rendered neighbouring page so that a
+        # swipe does not have to decode six icons before it can start.
+        self.assertLess(m.heap_now() - image, 380 * KB)
         m.drag(200, 200, 60, 200, 3, 10)
         self.go(m, CANCEL)
         self.assertEqual(m.heap_now(), image)
         shown = m.look()
-        m.drag(200, 244, 60, 244, 3, 10)        # between buttons; the icon screens' swipe handler is still on the screen object
+        m.drag(200, 100, 60, 100, 3, 10)        # gap between buttons; the icon swipe handler stays on the screen object
         self.assertEqual((m.look(), m.heap_now()), (shown, image))
 
     def test_quitting_leaks_nothing(self):

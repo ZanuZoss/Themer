@@ -1,6 +1,5 @@
+**/build/
+**/build_n7g*/
+**/__pycache__/
+*.pyc
 .DS_Store
-__pycache__/
-/build/
-/themer/build/
-/themer/home_order/build/
-/build-support/lvgl/build_n7g_small/

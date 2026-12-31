@@ -182,6 +182,16 @@ class OrderTests(Case):
         self.assertNotIn(b"hb.", self.files[DEVICE])
         self.assertEqual(Resident(self.files).boot().pages, MINE)
 
+    def test_hidden_app_is_not_restored(self):
+        Resident(self.files).boot().arrange(*MINE)
+        self.files[SETTINGS + "hidden_apps.txt"] = b"hb.b|Bravo\n"
+        visible = [i for page in Resident(self.files).boot().pages for i in page]
+        self.assertNotIn("hb.b", visible)
+        self.assertIn("hb.a", visible)
+        del self.files[SETTINGS + "hidden_apps.txt"]
+        restored = [i for page in Resident(self.files).boot().pages for i in page]
+        self.assertIn("hb.b", restored)
+
     def test_deleted_apps_close_the_gap_and_new_ones_go_last(self):
         Resident(self.files).boot().arrange(*MINE)
         uninstall(self.files, "hb.b")
@@ -300,109 +310,6 @@ class LayoutsTests(Case):
         self.files[DEFAULT] = b"S001\n"
         Resident(self.files).boot().arrange(*MINE)
         self.assertEqual(Resident(self.files).boot().pages, MINE)
-
-
-class CleanupTests(Case):
-    def setUp(self):
-        super().setUp()
-        self.icon = lambda i: f"{SETTINGS}Icons/A-{i}.bmh"
-        for i in A:
-            self.files[self.icon(i)] = b"icon"
-        self.files[SETTINGS + "Icons/N0dad029a.bmh"] = b"icon"
-
-    def boot(self, times=1):
-        for _ in range(times):
-            before = dict(self.files)
-            Resident(self.files).boot()
-        return {p for p in before if p not in self.files}
-
-    def app(self, name, folder):
-        install(self.files, name)
-        self.files[self.icon(name)] = b"icon"
-        self.files[f"/Data/{folder}/save.txt"] = b"1"
-        self.files[f"/Data/{folder}/levels/one.bin"] = b"2"
-
-    def test_removed_app_is_cleaned_up_at_the_second_start(self):
-        self.app("hb.road_rush", "RoadRush")
-        self.app("hb.road", "Road")
-        self.boot(2)
-        uninstall(self.files, "hb.road_rush")
-        self.assertEqual(self.boot(), set())
-        self.assertIn(b"-hb.road_rush\n", self.files[APPS])
-        self.assertEqual(self.boot(), {self.icon("hb.road_rush"), "/Data/RoadRush/save.txt", "/Data/RoadRush/levels/one.bin"})
-        self.assertNotIn(b"road_rush", self.files[APPS])
-        self.assertEqual(self.boot(2), set())
-        self.assertIn("/Data/Road/save.txt", self.files)
-
-    def test_reinstalled_in_between(self):
-        self.app("hb.doom", "Doom")
-        self.boot()
-        uninstall(self.files, "hb.doom")
-        self.boot()
-        install(self.files, "hb.doom")
-        self.assertEqual(self.boot(3), set())
-        self.assertIn("/Data/Doom/save.txt", self.files)
-
-    def test_app_that_does_not_load_keeps_its_data(self):
-        self.app("hb.doom", "Doom")
-        self.boot()
-        manifest = "/Apps/Doom.nanoapp/manifest.napp"
-        self.files[manifest] = self.files[manifest].replace(b"ok", b"BAD")
-        self.assertEqual(self.boot(4), set())
-        del self.files[manifest]                    # half a copy: only the folder name tells
-        self.assertEqual(self.boot(4), set())
-
-    def test_other_folder_name(self):
-        self.app("hb.doom", "Doom")
-        self.boot()
-        uninstall(self.files, "hb.doom")
-        self.files["/Apps/My Shooter.nanoapp/manifest.napp"] = b"HBNP\0hb.doom\0BAD"
-        self.assertEqual(self.boot(4), set())
-
-    def test_no_apps_folder(self):
-        self.app("hb.doom", "Doom")
-        self.boot()
-        for p in [p for p in self.files if p.startswith("/Apps/")]:
-            del self.files[p]
-        ipod = Resident(self.files)
-        ipod.extra = ["hb.a"]                       # from the old AllApps.pack
-        ipod.boot()
-        self.assertIn("/Data/Doom/save.txt", self.files)
-        self.assertNotIn(b"-", self.files[APPS])
-
-    def test_shared_and_personal_folders_stay(self):
-        names = ["Notes", "Paint", "Passwords", "Contacts", "Calendar", "Reminders", "Wallet", "Books", "CountdownDays",
-                 "Themer", "Settings", "Tethering", "HomeSnapshots"]
-        for n in names:
-            self.app("hb." + n.lower(), n)
-        self.files["/Data/Converter/rates.txt"] = b"r"
-        self.files["/Data/earpods.off"] = b""
-        self.boot()
-        kept = {p for p in self.files if p.startswith("/Data/") and "/Icons/A-" not in p}
-        uninstall(self.files, *("hb." + n.lower() for n in names))
-        self.assertEqual(self.boot(2), {self.icon("hb." + n.lower()) for n in names})
-        self.assertLessEqual(kept, set(self.files))
-
-    def test_leftover_icons_from_before(self):
-        self.files[self.icon("hb.angrybirds")] = b"icon"
-        self.files["/Data/AngryBirds/save"] = b"1"
-        self.assertEqual(self.boot(), set())
-        self.assertEqual(self.boot(), {self.icon("hb.angrybirds"), "/Data/AngryBirds/save"})
-
-    def test_save_files_of_cookie_clicker(self):
-        install(self.files, "hb.cookie_clicker")
-        self.files["/Data/CookieNano3A.sav"] = b"1"
-        self.boot(2)
-        self.assertIn("/Data/CookieNano3A.sav", self.files)
-        uninstall(self.files, "hb.cookie_clicker")
-        self.assertEqual(self.boot(2), {"/Data/CookieNano3A.sav"})
-
-    def test_damaged_list(self):
-        self.app("hb.doom", "Doom")
-        for text in (b"-", b"\n\n--\n", b"-hb.\n-hb.../..\n-hb.__\n-hb.Doom/\n", b"x" * 9000, bytes(range(256))):
-            self.files[APPS] = text
-            self.assertEqual(self.boot(2), set(), text[:20])
-
 
 
 if __name__ == "__main__":

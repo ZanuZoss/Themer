@@ -46,6 +46,7 @@ class Ipod:
         self.word(MODEL, VTABLE)
         self.heap, self.blocks, self.open, self.strings = HEAP, {}, {}, 0
         self.known, self.pages, self.saves, self.reloads, self.log = set(SYSTEM), [], 0, 0, []
+        self.hide_calls, self.show_calls = [], []
         self.fail_write = set()         # paths that cannot be written
         self.fail_load = False
         self.power = None               # power goes after so many written files
@@ -68,6 +69,7 @@ class Ipod:
             0x084B3026: lambda m, s, *a: self.text(self.word(s)) in self.known,
             0x084997F4: self.h_load, 0x08499380: self.h_save, 0x0849A258: self.h_rebuild,
             0x083F4DFC: lambda *a: self.view, 0x08400596: self.h_reload,
+            0x08499E68: self.hide_app, 0x0849A3DC: self.show_app,
         }
 
     # ---- memory
@@ -277,6 +279,22 @@ class Ipod:
 
     def h_reload(self, *_):
         self.reloads += 1
+        return 0
+
+    def hide_app(self, model, data, *_):
+        assert model == MODEL
+        name = self.text(data + 2)
+        self.hide_calls.append(name)
+        self.pages = [[n for n in page if n != name] for page in self.pages]
+        self.pages = [page for page in self.pages if page]
+        self.model_pages()
+        return 0
+
+    def show_app(self, model, data, *_):
+        assert model == MODEL
+        name = self.text(data + 2)
+        self.show_calls.append(name)
+        self.add(name)
         return 0
 
     def add(self, name):

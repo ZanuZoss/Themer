@@ -129,6 +129,16 @@ void hb_silver_home_hide_item(const char *sbid)
     ((sb_show_t)FN_THUMB(ADDR_SB_HIDE))(model, data);
 }
 
+void hb_silver_home_show_item(const char *sbid)
+{
+    void *model = ((get_ptr_t)FN_THUMB(ADDR_SB_MODEL))();
+    uint8_t data[160] = {0};
+    int i;
+    if (!model || !sbid) return;
+    for (i = 0; sbid[i] && i < 120; i++) data[2 + i] = (uint8_t)sbid[i];
+    ((sb_show_t)FN_THUMB(ADDR_SB_SHOW))(model, data);
+}
+
 void hb_silver_resdb_unpublish(void *node_storage)
 {
     void *model = ((get_ptr_t)FN_THUMB(ADDR_RES_MODEL))();
